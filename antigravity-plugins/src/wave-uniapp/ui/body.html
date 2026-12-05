@@ -1,0 +1,558 @@
+<div id="app" class="shell">
+  <!-- Top Brand & Utility Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 128 128" width="22" height="22">
+          <rect x="6" y="6" width="116" height="116" rx="28" fill="#10B981"/>
+          <path d="M26 75C39 75 43 45 58 45C73 45 75 85 90 85C98 85 102 68 106 60" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="96" cy="42" r="9" fill="#FEF08A"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <span class="brand-title">Wave UniApp</span>
+        <span id="modeBadge" class="badge muted">未检测项目</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btnSettings" class="btn ghost sm icon-btn" title="环境与打包设置" aria-expanded="false">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span>设置</span>
+      </button>
+      <button id="btnRefresh" class="btn ghost sm icon-btn" title="刷新项目与环境状态">
+        <svg class="ico ico-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+          <path d="M21 3v5h-5"/>
+        </svg>
+        <span>刷新</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Unified Project Selector & Live Telemetry Card -->
+  <section class="card context-card">
+    <div class="project-bar">
+      <div class="select-wrap">
+        <svg class="select-lead-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+        </svg>
+        <select id="projectSelect" class="select" aria-label="选择项目"></select>
+        <svg class="select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="6 9 12 15 18 9"/>
+        </svg>
+      </div>
+      <button id="btnPickFolder" class="btn secondary sm icon-btn" title="从磁盘选择 uni-app 项目目录">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          <line x1="12" y1="11" x2="12" y2="17"/>
+          <line x1="9" y1="14" x2="15" y2="14"/>
+        </svg>
+        <span>选择目录</span>
+      </button>
+    </div>
+
+    <!-- Compact Live Git Branch + config/index.js + Project Metadata -->
+    <div id="contextTelemetry" class="context-telemetry hidden">
+      <div id="envStrip" class="env-strip hidden">
+        <span id="envBranchPill" class="env-pill branch"></span>
+        <span id="envUrlPill" class="env-pill url mono truncate"></span>
+        <span id="envWgtPill" class="env-pill wgt mono"></span>
+        <button id="btnRestoreBackup" class="btn danger xs hidden">还原 config/index.js</button>
+      </div>
+      <div id="projectMeta" class="meta-strip hidden">
+        <span id="metaAppId" class="meta-chip mono"></span>
+        <span id="metaVersion" class="meta-chip mono"></span>
+        <span id="metaPath" class="meta-path mono truncate"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Environment Doctor Bar (hidden when everything is healthy) -->
+  <section id="envDoctorBar" class="doctor-bar hidden">
+    <div class="doctor-msg-wrap">
+      <svg class="ico doctor-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+        <line x1="12" y1="9" x2="12" y2="13"/>
+        <line x1="12" y1="17" x2="12.01" y2="17"/>
+      </svg>
+      <span id="envDoctorMsg" class="doctor-msg"></span>
+      <span id="envDoctorCount" class="doctor-count hidden"></span>
+    </div>
+    <button id="btnDoctorAction" class="btn danger xs hidden">去处理</button>
+  </section>
+
+  <!-- Build Diagnostics Panel -->
+  <section id="diagPanel" class="diag-panel hidden">
+    <div class="diag-head">
+      <div class="diag-title-wrap">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/>
+          <line x1="12" y1="8" x2="12" y2="12"/>
+          <line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+        <span class="diag-title">检测到阻断编译的问题</span>
+      </div>
+      <button id="btnFixDiagAi" class="btn ai sm hidden">✦ 让 AI 帮我修复</button>
+    </div>
+    <div id="diagList" class="diag-list"></div>
+  </section>
+
+  <!-- Settings Modal Dialog (native top-layer, never pushes action cards off-screen) -->
+  <dialog id="settingsPanel" class="settings-dialog" closedby="any" aria-labelledby="settingsTitle">
+    <div class="settings-dialog-shell">
+      <div class="settings-dialog-head">
+        <div class="card-head-left">
+          <h1 id="settingsTitle" class="card-title">环境分支与打包设置</h1>
+          <span class="card-subtitle">持久化保存于插件配置</span>
+        </div>
+        <button id="btnCloseSettings" type="button" class="btn ghost xs icon-only" title="关闭设置" aria-label="关闭设置">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="settings-dialog-body">
+        <div class="settings-group">
+          <div class="settings-group-label">分支与接口环境</div>
+          <div class="form-grid">
+            <label>
+              <span>测试打包分支</span>
+              <input id="cfgTestBranch" type="text" placeholder="master" />
+            </label>
+            <label>
+              <span>正式打包分支</span>
+              <input id="cfgProdBranch" type="text" placeholder="base" />
+            </label>
+            <label class="full">
+              <span>测试环境 baseUrl（日常开发 &amp; 测试包）</span>
+              <input id="cfgTestUrl" type="text" placeholder="http://your-test-api:30200" />
+            </label>
+            <label class="full">
+              <span>正式环境 baseUrl（正式包）</span>
+              <input id="cfgProdUrl" type="text" placeholder="http://your-prod-api:30200" />
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-group-label">构建与产物输出</div>
+          <div class="form-grid">
+            <label>
+              <span>H5 端口（0 = 自动）</span>
+              <input id="cfgH5Port" type="number" min="0" max="65535" />
+            </label>
+            <label>
+              <span>WGT 输出目录</span>
+              <input id="cfgWgtDir" type="text" placeholder="unpackage/release" />
+            </label>
+            <label class="full">
+              <span>WGT 输出文件名 / 模板（支持 ${appid} ${env} ${version} ${date}）</span>
+              <input id="cfgWgtTpl" type="text" placeholder="${appid}.wgt" />
+            </label>
+            <label class="full">
+              <span>HBuilderX 插件目录</span>
+              <input id="cfgHbxPath" type="text" />
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-group-label">自动化行为</div>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span class="toggle-text">H5 就绪后自动打开默认浏览器</span>
+              <input id="cfgAutoBrowser" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-text">WGT 打包完成后在 Finder 定位产物</span>
+              <input id="cfgAutoFinder" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-text">打包结束还原 config/index.js 后自动切回原分支</span>
+              <input id="cfgRestoreBranch" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="row-end settings-footer">
+        <button id="btnCancelSettings" type="button" class="btn ghost sm">取消</button>
+        <button id="btnSaveSettings" type="button" class="btn primary sm">保存设置</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Primary 2-Column Workflow Cards -->
+  <section class="actions-grid">
+    <!-- Card 1: Daily Dev H5 Preview -->
+    <div class="card action-card h5-card">
+      <div class="card-head">
+        <div class="card-head-left">
+          <span class="card-icon emerald" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <line x1="3.6" y1="9" x2="20.4" y2="9"/>
+              <line x1="3.6" y1="15" x2="20.4" y2="15"/>
+              <path d="M11.5 3a17 17 0 0 0 0 18"/>
+              <path d="M12.5 3a17 17 0 0 1 0 18"/>
+            </svg>
+          </span>
+          <div class="card-title-stack">
+            <span class="card-title">H5 实时预览</span>
+            <span class="card-subtitle">日常开发 · 热重载</span>
+          </div>
+        </div>
+        <span id="h5StatusPill" class="pill stopped"><span class="status-dot"></span><span class="pill-label">已停止</span></span>
+      </div>
+
+      <!-- H5 Runtime Config Strip (Band 2 when stopped/starting/error) -->
+      <div id="h5MetaBar" class="card-meta-bar h5-meta-bar hidden">
+        <div class="meta-bar-info">
+          <span class="meta-bar-label">预览端口</span>
+          <span id="h5PortBadge" class="meta-bar-badge emerald mono">自动</span>
+          <span id="h5BrowserBadge" class="meta-bar-tag">自动开浏览器</span>
+        </div>
+        <button id="btnH5QuickCfg" class="btn ghost xs" title="调整 H5 端口与自动打开行为">配置</button>
+      </div>
+
+      <!-- Live URL Bar (Band 2 when running) -->
+      <div id="h5UrlLine" class="url-line hidden">
+        <span class="url-dot" aria-hidden="true"></span>
+        <span id="h5UrlText" class="mono truncate url-value"></span>
+        <button id="btnCopyH5Url" class="btn ghost xs icon-only" title="复制本地地址" aria-label="复制本地地址">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="h5HintLine" class="hint-strip truncate">当前分支 · 测试环境 · isWgt: false</div>
+
+      <div id="h5ErrLine" class="err-line hidden"></div>
+
+      <!-- Bottom-anchored H5 Action Deck -->
+      <div class="action-deck h5-action-deck">
+        <button id="btnStartH5" class="btn mode-tile mode-h5">
+          <div class="mode-tile-top">
+            <div class="mode-tile-head">
+              <span class="mode-tile-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="7 4 20 12 7 20 7 4"/>
+                </svg>
+              </span>
+              <span id="btnStartH5Label" class="mode-btn-title">启动 H5 预览</span>
+            </div>
+            <svg class="mode-tile-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="5" y1="12" x2="19" y2="12"/>
+              <polyline points="12 5 19 12 12 19"/>
+            </svg>
+          </div>
+          <span id="btnStartH5Sub" class="mode-btn-sub mono truncate">测试环境 · isWgt: false · 热重载</span>
+        </button>
+
+        <div id="h5StartingRow" class="h5-starting-tile hidden">
+          <div class="h5-starting-meta">
+            <span class="h5-starting-title">
+              <span class="status-dot starting-pulse" aria-hidden="true"></span>
+              <span>正在启动 H5 编译服务…</span>
+            </span>
+            <span class="h5-starting-sub truncate">首次编译约需数秒，就绪后自动支持热重载</span>
+          </div>
+          <button id="btnStopH5Starting" class="btn danger sm icon-btn">
+            <svg class="ico" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="6" y="6" width="12" height="12" rx="2"/>
+            </svg>
+            <span>停止</span>
+          </button>
+        </div>
+
+        <div id="h5RunningGrid" class="h5-running-grid hidden">
+          <div class="h5-running-row">
+            <button id="btnOpenBrowser" class="btn primary sm icon-btn h5-btn-grow">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                <polyline points="15 3 21 3 21 9"/>
+                <line x1="10" y1="14" x2="21" y2="3"/>
+              </svg>
+              <span>打开浏览器</span>
+            </button>
+            <button id="btnToggleQr" class="btn secondary sm icon-btn hidden">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="7" rx="1"/>
+                <rect x="14" y="3" width="7" height="7" rx="1"/>
+                <rect x="3" y="14" width="7" height="7" rx="1"/>
+                <path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h1M20 14h1"/>
+              </svg>
+              <span id="btnToggleQrLabel">手机扫码</span>
+            </button>
+          </div>
+          <div class="h5-running-row">
+            <button id="btnRestartH5" class="btn secondary sm icon-btn h5-btn-grow">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+                <path d="M21 3v5h-5"/>
+              </svg>
+              <span>重启服务</span>
+            </button>
+            <button id="btnStopH5" class="btn danger sm icon-btn h5-btn-grow">
+              <svg class="ico" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+              <span>停止服务</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Offline LAN QR Preview Drawer -->
+      <div id="h5QrDrawer" class="qr-drawer hidden">
+        <div class="qr-layout">
+          <div id="h5QrBox" class="qr-box"></div>
+          <div class="qr-meta">
+            <div class="qr-title">局域网真机扫码预览</div>
+            <div class="qr-caption">纯本地离线生成 · 手机与本机需在同一 Wi-Fi</div>
+            <div id="h5QrUrlText" class="qr-url mono"></div>
+            <div id="h5LanIpRow" class="qr-ip-row hidden">
+              <span class="subtext">网卡</span>
+              <select id="lanIpSelect" class="select xs" aria-label="选择局域网 IP"></select>
+            </div>
+            <div class="btn-row compact">
+              <button id="btnCopyLanUrl" class="btn secondary xs icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                <span>复制局域网地址</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Card 2: WGT Packaging (Test & Prod) -->
+    <div class="card action-card wgt-card">
+      <div class="card-head">
+        <div class="card-head-left">
+          <span class="card-icon blue" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+              <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+              <line x1="12" y1="22.08" x2="12" y2="12"/>
+            </svg>
+          </span>
+          <div class="card-title-stack">
+            <span class="card-title">WGT 热更新打包</span>
+            <span class="card-subtitle">完后自动还原 config/index.js</span>
+          </div>
+        </div>
+        <span id="wgtStatusPill" class="pill stopped"><span class="status-dot"></span><span class="pill-label">待命</span></span>
+      </div>
+
+      <!-- Version Check & One-Click Bump Strip -->
+      <div id="wgtVersionBar" class="card-meta-bar version-bar hidden">
+        <div class="meta-bar-info version-info">
+          <span class="meta-bar-label version-label">当前版本</span>
+          <span id="wgtVersionBadge" class="meta-bar-badge version-badge mono">v1.0.0 (100)</span>
+          <span id="wgtSameVersionWarn" class="version-warn hidden">与上次相同</span>
+        </div>
+        <div class="version-actions" role="group" aria-label="版本号自增">
+          <button id="btnBumpPatch" class="btn secondary xs" title="修订号 +1 且 versionCode +1">+0.0.1</button>
+          <button id="btnBumpMinor" class="btn ghost xs" title="次版本号 +1 且 versionCode +1">+0.1.0</button>
+        </div>
+      </div>
+
+      <div id="wgtInfoLine" class="hint-strip truncate">自动切目标分支 → 设 isWgt: true → 打包 → 自动还原</div>
+
+      <!-- Live 4-Step WGT Build Stepper & Cancel Bar -->
+      <div id="wgtProgressBar" class="wgt-progress hidden">
+        <div class="wgt-progress-top">
+          <div class="wgt-progress-info">
+            <span id="wgtStageText" class="wgt-stage-text">准备打包…</span>
+            <span id="wgtElapsedText" class="wgt-elapsed mono">已耗时 0s</span>
+          </div>
+          <button id="btnCancelWgt" class="btn danger xs">取消打包</button>
+        </div>
+        <div class="wgt-stepper" aria-label="打包阶段进度">
+          <div class="step-item" data-step="switching_branch">
+            <div class="step-bar"></div>
+            <span class="step-label">切分支</span>
+          </div>
+          <div class="step-item" data-step="compiling">
+            <div class="step-bar"></div>
+            <span class="step-label">编译资源</span>
+          </div>
+          <div class="step-item" data-step="zipping">
+            <div class="step-bar"></div>
+            <span class="step-label">封装体检</span>
+          </div>
+          <div class="step-item" data-step="restoring">
+            <div class="step-bar"></div>
+            <span class="step-label">还原配置</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- WGT Health & Size Delta Report -->
+      <div id="wgtHealthBox" class="wgt-health hidden">
+        <div id="wgtHealthSummary" class="wgt-health-metrics"></div>
+        <div id="wgtHealthWarn" class="wgt-health-warn hidden"></div>
+        <div id="wgtTopFiles" class="wgt-top-files hidden"></div>
+      </div>
+
+      <div id="wgtFooterRow" class="btn-row wgt-result-actions hidden">
+        <button id="btnRevealLastWgt" class="btn secondary xs icon-btn hidden">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span>Finder 定位最新包</span>
+        </button>
+      </div>
+
+      <!-- Bottom-anchored WGT Action Deck -->
+      <div class="action-deck wgt-action-deck">
+        <!-- Env-aware 2 tactile workflow tiles -->
+        <div id="wgtEnvButtons" class="wgt-mode-row">
+          <button id="btnBuildWgtTest" class="btn mode-tile mode-test">
+            <div class="mode-tile-head">
+              <span class="mode-tile-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 3h6"/>
+                  <path d="M10 3v6.5L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"/>
+                </svg>
+              </span>
+              <span class="mode-btn-title">打包测试 WGT</span>
+            </div>
+            <span id="lblTestSub" class="mode-btn-sub mono truncate">master · 测试地址</span>
+          </button>
+          <button id="btnBuildWgtProd" class="btn mode-tile mode-prod">
+            <div class="mode-tile-head">
+              <span class="mode-tile-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+              </span>
+              <span id="lblProdTitle" class="mode-btn-title">打包正式 WGT</span>
+            </div>
+            <span id="lblProdSub" class="mode-btn-sub mono truncate">base · 正式地址</span>
+          </button>
+        </div>
+
+        <!-- Generic single hero tile for uni-app projects without config/index.js -->
+        <div id="wgtGenericRow" class="wgt-generic-row hidden">
+          <button id="btnBuildWgtGeneric" class="btn mode-tile mode-test mode-generic">
+            <div class="mode-tile-top">
+              <div class="mode-tile-head">
+                <span class="mode-tile-ico" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                  </svg>
+                </span>
+                <span class="mode-btn-title">一键打包 WGT</span>
+              </div>
+              <svg class="mode-tile-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="5" y1="12" x2="19" y2="12"/>
+                <polyline points="12 5 19 12 12 19"/>
+              </svg>
+            </div>
+            <span id="lblGenericSub" class="mode-btn-sub mono truncate">免开 HBuilderX · 编译并封装 .wgt</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Recent WGT Artifacts -->
+  <section id="recentWgtsSection" class="card recent-card hidden">
+    <div class="card-head">
+      <div class="card-head-left">
+        <span class="card-title">最近打包的 WGT</span>
+        <span id="recentWgtsCount" class="count-pill">0</span>
+      </div>
+    </div>
+    <div id="recentWgtsList" class="wgt-list"></div>
+  </section>
+
+  <!-- Auxiliary Collapsible Section: WeChat Mini Program -->
+  <details id="auxMpSection" class="card aux-card">
+    <summary class="aux-summary">
+      <div class="aux-summary-left">
+        <svg class="ico aux-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+        <span class="aux-dot-mp" aria-hidden="true"></span>
+        <span class="card-title">微信小程序编译</span>
+        <span class="card-subtitle">mp-weixin</span>
+      </div>
+      <span id="mpWeixinPill" class="pill stopped"><span class="status-dot"></span><span class="pill-label">未编译</span></span>
+    </summary>
+    <div class="aux-body">
+      <div class="subtext">复用纯 Node 编译器编译微信小程序产物，编译后可直达微信开发者工具或 Finder。</div>
+      <div id="mpWeixinOutLine" class="url-line hidden">
+        <span id="mpWeixinOutText" class="mono truncate url-value"></span>
+      </div>
+      <div id="mpWeixinErrLine" class="err-line hidden"></div>
+      <div class="btn-row">
+        <button id="btnBuildMpWeixin" class="btn secondary sm icon-btn">
+          <svg class="ico" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          <span>编译微信小程序</span>
+        </button>
+        <button id="btnOpenMpWeixin" class="btn primary sm icon-btn hidden">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+            <polyline points="15 3 21 3 21 9"/>
+            <line x1="10" y1="14" x2="21" y2="3"/>
+          </svg>
+          <span>微信开发者工具打开</span>
+        </button>
+        <button id="btnRevealMpWeixin" class="btn ghost sm icon-btn hidden">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span>Finder 定位产物</span>
+        </button>
+      </div>
+      <div id="mpWeixinNoCliHint" class="subtext hidden">未检测到本机微信开发者工具 CLI，编译后可使用 Finder 定位产物目录手动导入。</div>
+    </div>
+  </details>
+
+  <!-- IDE Output Console -->
+  <section class="card log-card">
+    <div class="log-head">
+      <div class="log-head-left">
+        <svg class="ico log-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="4 17 10 11 4 5"/>
+          <line x1="12" y1="19" x2="20" y2="19"/>
+        </svg>
+        <span class="card-title">编译与环境日志</span>
+        <span id="logLiveDot" class="log-live-dot hidden" title="实时输出中"></span>
+      </div>
+      <div class="btn-row compact">
+        <button id="btnSendErrorAi" class="btn ai xs hidden">✦ 发给 AI 修报错</button>
+        <button id="btnCopyLogs" class="btn ghost xs icon-btn" title="复制日志内容">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span>复制</span>
+        </button>
+        <button id="btnClearLogs" class="btn ghost xs">清空</button>
+      </div>
+    </div>
+    <pre id="logBox" class="log-box empty">等待操作… 日常开发点击「启动 H5 预览」，发版直接点击测试或正式 WGT 按钮（打包结束自动还原 config/index.js）。</pre>
+  </section>
+
+  <!-- Floating Toast -->
+  <div id="toastBar" class="toast hidden" role="status" aria-live="polite"></div>
+</div>

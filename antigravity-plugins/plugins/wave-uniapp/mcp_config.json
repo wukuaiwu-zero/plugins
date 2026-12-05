@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "uniapp": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/run-server.sh",
+        "--data_dir=${PLUGIN_DATA}",
+        "--ui_html=${PLUGIN_ROOT}/ui/app.html"
+      ]
+    }
+  }
+}

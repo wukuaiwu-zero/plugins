@@ -1,0 +1,158 @@
+{
+  "name": "wave-uniapp",
+  "displayName": "Wave UniApp",
+  "description": "免开 HBuilderX 的极简 macOS uni-app 工具箱：一键编译 H5 进浏览器、一键打 WGT 包、常用 Git 快捷指令。",
+  "version": "0.1.0",
+  "publisher": "waveide",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "SCM Providers"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "wave-uniapp-sidebar",
+          "title": "Wave UniApp",
+          "icon": "resources/wave-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "wave-uniapp-sidebar": [
+        {
+          "id": "waveUniApp.actionsView",
+          "name": "UniApp 与 Git 快捷台"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "waveUniApp.startH5",
+        "title": "Wave UniApp: 编译并打开 H5 浏览器预览",
+        "icon": "$(play)"
+      },
+      {
+        "command": "waveUniApp.stopH5",
+        "title": "Wave UniApp: 停止 H5 预览服务",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "waveUniApp.h5Menu",
+        "title": "Wave UniApp: H5 预览控制菜单"
+      },
+      {
+        "command": "waveUniApp.buildWgt",
+        "title": "Wave UniApp: 打包 WGT 资源包",
+        "icon": "$(package)"
+      },
+      {
+        "command": "waveUniApp.openOutput",
+        "title": "Wave UniApp: 查看编译日志",
+        "icon": "$(output)"
+      },
+      {
+        "command": "waveUniApp.refreshProject",
+        "title": "Wave UniApp: 重新识别项目与 Git 状态",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "waveUniApp.gitMenu",
+        "title": "Wave UniApp: Git 快捷指令菜单",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "waveUniApp.gitQuickCommitPush",
+        "title": "Wave Git: 一键暂存提交并推送"
+      },
+      {
+        "command": "waveUniApp.gitPull",
+        "title": "Wave Git: 拉取最新代码 (Pull)"
+      },
+      {
+        "command": "waveUniApp.gitPush",
+        "title": "Wave Git: 推送当前分支 (Push)"
+      },
+      {
+        "command": "waveUniApp.gitSwitchBranch",
+        "title": "Wave Git: 切换/新建分支"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "waveUniApp.refreshProject",
+          "when": "view == waveUniApp.actionsView",
+          "group": "navigation"
+        },
+        {
+          "command": "waveUniApp.openOutput",
+          "when": "view == waveUniApp.actionsView",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Wave UniApp",
+      "properties": {
+        "waveUniApp.hbuilderxPluginsPath": {
+          "type": "string",
+          "default": "/Applications/HBuilderX.app/Contents/HBuilderX/plugins",
+          "description": "本机 HBuilderX 插件目录路径（仅在运行非 CLI 老式 HBuilderX 工程时直接调用其内置纯 Node 编译器，不会打开 HBuilderX 界面）。"
+        },
+        "waveUniApp.h5Port": {
+          "type": "number",
+          "default": 0,
+          "description": "H5 预览指定端口（0 表示自动分配）。"
+        },
+        "waveUniApp.autoOpenBrowser": {
+          "type": "boolean",
+          "default": true,
+          "description": "H5 编译就绪后自动在系统默认浏览器打开预览地址。"
+        },
+        "waveUniApp.wgtOutputDir": {
+          "type": "string",
+          "default": "unpackage/release",
+          "description": "生成的 .wgt 文件保存目录（相对于项目根目录）。"
+        },
+        "waveUniApp.wgtFileNameTemplate": {
+          "type": "string",
+          "default": "${appid}.wgt",
+          "description": "WGT 文件名模板，支持占位符：${appid}、${name}、${version}、${date}。"
+        },
+        "waveUniApp.autoRevealWgtInFinder": {
+          "type": "boolean",
+          "default": true,
+          "description": "WGT 打包完成后自动在 macOS Finder 中定位该文件。"
+        },
+        "waveUniApp.gitPullRebase": {
+          "type": "boolean",
+          "default": false,
+          "description": "执行快捷 Git Pull 时是否附加 --rebase 参数。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "package": "pnpm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  },
+  "packageManager": "pnpm@10.26.2+sha512.0e308ff2005fc7410366f154f625f6631ab2b16b1d2e70238444dd6ae9d630a8482d92a451144debc492416896ed16f7b114a86ec68b8404b2443869e68ffda6"
+}
