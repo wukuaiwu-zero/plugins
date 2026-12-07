@@ -1125,10 +1125,53 @@ async function callTool(name: string, args: Record<string, unknown>) {
   }
 }
 
+let activeProjectSyncInFlight = false;
+let activeProjectSyncTimer: number | null = null;
+
+async function syncActiveProjectOnce(opts?: { silentToast?: boolean }) {
+  if (document.hidden || activeProjectSyncInFlight) return;
+  activeProjectSyncInFlight = true;
+  try {
+    const res = await app.callServerTool({ name: 'app_get_active_project', arguments: {} });
+    if (res.isError || !res.structuredContent) return;
+    const nextRoot =
+      typeof (res.structuredContent as { activeRoot?: unknown }).activeRoot === 'string'
+        ? ((res.structuredContent as { activeRoot: string }).activeRoot || '')
+        : '';
+    const curRoot = currentState?.activeProject?.rootDir || '';
+    if (nextRoot && nextRoot !== curRoot) {
+      const stateRes = await callTool('app_get_state', {});
+      const nextSnap = stateRes?.structuredContent as unknown as UniSnapshot | undefined;
+      if (!opts?.silentToast && nextSnap?.activeProject?.displayName) {
+        showToast(`已联动切换到项目：${nextSnap.activeProject.displayName}`);
+      }
+    }
+  } catch {
+    // ignore background sync error
+  } finally {
+    activeProjectSyncInFlight = false;
+  }
+}
+
+function syncProjectPollTimer() {
+  if (!document.hidden) {
+    if (activeProjectSyncTimer === null) {
+      activeProjectSyncTimer = window.setInterval(() => void syncActiveProjectOnce(), 2500);
+    }
+  } else if (activeProjectSyncTimer !== null) {
+    window.clearInterval(activeProjectSyncTimer);
+    activeProjectSyncTimer = null;
+  }
+}
+
+window.addEventListener('focus', () => void syncActiveProjectOnce());
+
 document.addEventListener('visibilitychange', () => {
   syncTimers();
+  syncProjectPollTimer();
   if (!document.hidden && currentState) {
     updateElapsedDisplay();
+    void syncActiveProjectOnce();
     if (desiredPollIntervalMs > 0) {
       void pollRuntimeOnce();
     }
@@ -1137,6 +1180,10 @@ document.addEventListener('visibilitychange', () => {
 
 const cleanupAllTimers = () => {
   clearRuntimeTimers();
+  if (activeProjectSyncTimer !== null) {
+    window.clearInterval(activeProjectSyncTimer);
+    activeProjectSyncTimer = null;
+  }
   if (toastTimer) {
     window.clearTimeout(toastTimer);
     toastTimer = null;
@@ -1147,6 +1194,7 @@ const cleanupAllTimers = () => {
   }
 };
 window.addEventListener('pagehide', cleanupAllTimers);
+syncProjectPollTimer();
 window.addEventListener('beforeunload', cleanupAllTimers);
 
 btnRefresh.addEventListener('click', () => {

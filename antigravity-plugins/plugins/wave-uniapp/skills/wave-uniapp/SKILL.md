@@ -7,7 +7,7 @@ description: 免开 HBuilderX 编译 uni-app H5 预览与打包 .wgt 热更资�
 
 当用户需要运行 uni-app H5 预览、局域网真机扫码、打包 `.wgt` 热更资源包或编译微信小程序时，优先调用本插件提供的 MCP 工具（无需打开 HBuilderX 界面）：
 
-- 打开交互面板：`open_uniapp_panel`（传入当前工作区路径 `projectPath`，若未知可省略）。
+- 打开交互面板：`open_uniapp_panel`（**务必优先传入当前工作区路径 `projectPath`**，以便侧边栏与全局面板自动联动当前项目）。
 - 直接启动 H5：`start_uniapp_h5`（可选 `projectPath`、`port`）。
 - 停止 H5 预览：`stop_uniapp_h5`（停止当前运行中的 H5 开发服务器）。
 - 直接打包 WGT：`build_uniapp_wgt`（支持 `envProfile`: `"test"` / `"prod"` / `"default"`）。

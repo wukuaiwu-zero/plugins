@@ -119,6 +119,9 @@ function copyRecursive(src, dest) {
       copyRecursive(srcPath, destPath);
     } else {
       fs.copyFileSync(srcPath, destPath);
+      if (entry.name.endsWith('.sh')) {
+        fs.chmodSync(destPath, 0o755);
+      }
     }
   }
 }

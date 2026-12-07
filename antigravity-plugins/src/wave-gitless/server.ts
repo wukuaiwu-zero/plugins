@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { RootsListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   getDataDir,
@@ -9,6 +10,8 @@ import {
   saveState,
   atomicWriteFileSync,
   rememberPath,
+  readLatestHostWorkspace,
+  fileUriToLocalPath,
   discoverCandidateFolders,
   pickMacFolder,
   openExternalUrl,
@@ -136,7 +139,11 @@ function saveGitPrefs(patch: { bypassProxy?: boolean }): { bypassProxy: boolean 
   return next;
 }
 
-function runGit(cwd: string, args: string[], opts?: { network?: boolean; bypassProxy?: boolean }): Promise<string> {
+function runGit(
+  cwd: string,
+  args: string[],
+  opts?: { network?: boolean; bypassProxy?: boolean; timeoutMs?: number },
+): Promise<string> {
   return runGitCore(cwd, args, {
     ...opts,
     defaultBypassProxy: getGitPrefs().bypassProxy,
@@ -404,25 +411,98 @@ function parseRefBadges(refsRaw: string): { refs: RefBadge[]; isHead: boolean } 
   return { refs: badges, isHead };
 }
 
-function getDiscoveredRepos(preferredPath?: string): { repos: string[]; activeRepo?: string } {
+let cachedMcpRootPaths: string[] = [];
+let cachedMcpRootsUpdatedAt = 0;
+
+function findGitRootSync(dir?: string): string | undefined {
+  if (!dir || !fs.existsSync(dir)) return undefined;
+  let cur = path.resolve(dir);
+  try {
+    if (!fs.statSync(cur).isDirectory()) cur = path.dirname(cur);
+  } catch {
+    return undefined;
+  }
+  for (let i = 0; i < 20; i += 1) {
+    if (isGitRepoDir(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function getDiscoveredRepos(
+  preferredPath?: string,
+  opts?: { remember?: boolean; syncShared?: boolean },
+): { repos: string[]; activeRepo?: string } {
   const st = loadState(DATA_DIR);
+  const hostWs = readLatestHostWorkspace(DATA_DIR);
   const set = new Set<string>();
-  if (preferredPath && fs.existsSync(preferredPath)) set.add(path.resolve(preferredPath));
-  if (st.activePath && fs.existsSync(st.activePath) && isGitRepoDir(st.activePath)) set.add(st.activePath);
+
+  const resolvedPreferred = findGitRootSync(preferredPath);
+  if (resolvedPreferred) set.add(resolvedPreferred);
+
+  let hostGitRoot: string | undefined;
+  if (hostWs) {
+    for (const p of hostWs.workspacePaths) {
+      const root = findGitRootSync(p);
+      if (root) {
+        if (!hostGitRoot) hostGitRoot = root;
+        set.add(root);
+      }
+    }
+  }
+
+  let mcpGitRoot: string | undefined;
+  for (const p of cachedMcpRootPaths) {
+    const root = findGitRootSync(p);
+    if (root) {
+      if (!mcpGitRoot) mcpGitRoot = root;
+      set.add(root);
+    }
+  }
+
+  const stateActive = st.activePath && isGitRepoDir(st.activePath) ? path.resolve(st.activePath) : undefined;
+  if (stateActive) set.add(stateActive);
   for (const r of st.recentPaths) {
-    if (isGitRepoDir(r)) set.add(r);
+    if (isGitRepoDir(r)) set.add(path.resolve(r));
   }
   for (const d of discoverCandidateFolders(isGitRepoDir)) set.add(d);
 
   const repos = Array.from(set);
   let activeRepo: string | undefined;
-  if (preferredPath) {
-    const resolved = path.resolve(preferredPath);
-    if (isGitRepoDir(resolved)) activeRepo = resolved;
+
+  if (resolvedPreferred) {
+    activeRepo = resolvedPreferred;
+    if (opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeRepo, { syncShared: Boolean(opts?.syncShared) });
+    }
+    return { repos, activeRepo };
   }
-  if (!activeRepo && st.activePath && isGitRepoDir(st.activePath)) activeRepo = st.activePath;
-  if (!activeRepo) activeRepo = repos[0];
-  if (activeRepo) rememberPath(DATA_DIR, activeRepo);
+
+  const stateTs = stateActive ? st.activeUpdatedAt || 0 : 0;
+  const hostTs = hostGitRoot ? hostWs?.updatedAt || 0 : 0;
+  const mcpTs = mcpGitRoot ? cachedMcpRootsUpdatedAt : 0;
+
+  if (mcpGitRoot && mcpTs > stateTs && mcpTs >= hostTs) {
+    activeRepo = mcpGitRoot;
+    if (opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeRepo, { updatedAt: mcpTs });
+    }
+  } else if (hostGitRoot && (!stateActive || hostTs > stateTs)) {
+    activeRepo = hostGitRoot;
+    if (opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeRepo, { updatedAt: hostTs });
+    }
+  } else if (stateActive) {
+    activeRepo = stateActive;
+  } else {
+    activeRepo = mcpGitRoot || hostGitRoot || repos[0];
+    if (activeRepo && opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeRepo);
+    }
+  }
+
   return { repos, activeRepo };
 }
 
@@ -543,6 +623,77 @@ function parseCommitLogOutput(out: string): GitCommitItem[] {
   return items;
 }
 
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeGitDateArg(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('-') || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`日期格式不合法：${trimmed}`);
+  }
+  return trimmed;
+}
+
+function sanitizePathFilters(raw?: string): string[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return [];
+  const parts = trimmed
+    .split(/[,，\n]+/)
+    .map((p) => p.trim().replace(/\\/g, '/').replace(/^\/+/, ''))
+    .filter(Boolean);
+  for (const p of parts) {
+    if (/[\x00-\x1f\x7f]/.test(p) || p.split('/').some((seg) => seg === '..')) {
+      throw new Error(`路径过滤格式不合法：${p}`);
+    }
+  }
+  return parts;
+}
+
+function isEmptyRepoLogError(err: unknown): boolean {
+  const e = err as { stderr?: string; message?: string } | null;
+  const text = `${e?.stderr || ''} ${e?.message || ''}`;
+  return /does not have any commits yet|bad default revision ['"]?HEAD['"]?|your current branch .* does not have any commits yet/i.test(
+    text,
+  );
+}
+
+function formatGraphLogError(
+  err: unknown,
+  ctx: { branch?: string; pickaxe?: string; allBranches?: boolean; regex?: boolean },
+): Error {
+  const e = err as { killed?: boolean; signal?: string; code?: string | number; stderr?: string; message?: string } | null;
+  const raw = `${e?.stderr || ''} ${e?.message || ''}`.trim();
+  if (e?.killed || e?.signal === 'SIGTERM' || /ETIMEDOUT|timed out/i.test(raw)) {
+    if (ctx.pickaxe) {
+      return new Error(
+        ctx.allBranches && !ctx.branch
+          ? '检索超时（超过 45 秒）：全部分支代码变更检索范围过大，建议先缩小「指定分支」「路径」或「时间范围」后再查'
+          : '检索超时（超过 45 秒）：代码变更历史范围过大，建议结合「路径」或「时间范围」缩小检索范围',
+      );
+    }
+    return new Error('检索超时，请缩小分支或时间范围后重试');
+  }
+  if (/unknown revision or path not in the working tree|ambiguous argument/i.test(raw)) {
+    if (ctx.branch) {
+      return new Error(`指定分支「${ctx.branch}」在当前仓库中不存在，请重新选择分支或点击重置`);
+    }
+    return new Error('指定的分支或路径参数在当前仓库中不存在');
+  }
+  if (/brackets|invalid regular expression|unmatched|parenthes|trailing backslash|repetition-operator/i.test(raw)) {
+    return new Error('正则表达式语法有误，请检查特殊符号或关闭「正则」模式');
+  }
+  if (raw) {
+    const firstLine = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && !l.startsWith('Command failed:'));
+    return new Error(firstLine ? `检索失败：${firstLine}` : `检索失败：${formatErrorMessage(err)}`);
+  }
+  return new Error('提交历史检索失败，请稍后重试');
+}
+
 async function getCommitGraph(
   repoRoot: string,
   opts: {
@@ -552,50 +703,106 @@ async function getCommitGraph(
     grep?: string;
     author?: string;
     pickaxe?: string;
+    pickaxeMode?: 'diff' | 'count';
+    regex?: boolean;
+    caseSensitive?: boolean;
+    since?: string;
+    until?: string;
+    noMerges?: boolean;
+    pathFilter?: string;
     skip?: number;
     limit?: number;
     filePath?: string;
   },
-): Promise<{ commits: GitCommitItem[]; hasMore: boolean; nextSkip: number }> {
+): Promise<{ commits: GitCommitItem[]; hasMore: boolean; nextSkip: number; scanned?: number }> {
   const sep = '\x1f';
   const recSep = '\x1e';
-  const query = (opts.query || '').trim().toLowerCase();
+  const queryRaw = (opts.query || '').trim();
+  const queryTerms = queryRaw
+    ? queryRaw
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+    : [];
   const grep = (opts.grep || '').trim();
   const author = (opts.author || '').trim();
   const pickaxe = (opts.pickaxe || '').trim();
+  const pickaxeMode: 'diff' | 'count' = opts.pickaxeMode === 'count' ? 'count' : 'diff';
+  const useRegex = Boolean(opts.regex);
+  const caseSensitive = Boolean(opts.caseSensitive);
   const branch = (opts.branch || '').trim();
+  const since = sanitizeGitDateArg(opts.since);
+  const untilRaw = sanitizeGitDateArg(opts.until);
+  const until = untilRaw && /^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? `${untilRaw} 23:59:59` : untilRaw;
+  const noMerges = Boolean(opts.noMerges);
+  const pathSpecs = opts.filePath?.trim() ? [] : sanitizePathFilters(opts.pathFilter);
   const skip = Math.max(0, Math.floor(opts.skip || 0));
   const requestedLimit = Math.min(Math.max(Math.floor(opts.limit || 100), 1), 220);
+  const safeBranch = branch ? sanitizeGitRefArg(branch, '分支名称') : '';
+  const gitTimeoutMs = pickaxe ? 45_000 : 30_000;
 
   const buildBaseArgs = (batchSkip: number, batchLimit: number) => {
     const args = ['log', '--date-order', '--decorate=full', `--skip=${batchSkip}`, '-n', String(batchLimit)];
-    if (branch) {
-      args.push(sanitizeGitRefArg(branch, '分支名称'));
+    if (safeBranch) {
+      args.push(safeBranch);
     } else if (opts.allBranches && !opts.filePath) {
       args.push('--all');
     }
+    if (noMerges) {
+      args.push('--no-merges');
+    }
+    if (since) {
+      args.push(`--since=${since}`);
+    }
+    if (until) {
+      args.push(`--until=${until}`);
+    }
+    if (!caseSensitive && (grep || author || pickaxe)) {
+      args.push('--regexp-ignore-case');
+    }
+    if (grep || author) {
+      args.push(useRegex ? '--extended-regexp' : '--fixed-strings');
+    }
     if (grep) {
-      args.push('--regexp-ignore-case', `--grep=${grep}`);
+      args.push(`--grep=${grep}`);
     }
     if (author) {
-      args.push('--regexp-ignore-case', `--author=${author}`);
+      args.push(`--author=${author}`);
     }
     if (pickaxe) {
-      args.push(`-S${pickaxe}`);
+      if (pickaxeMode === 'count') {
+        if (useRegex) {
+          args.push('--pickaxe-regex');
+        }
+        args.push(`-S${pickaxe}`);
+      } else {
+        const pattern = useRegex ? pickaxe : escapeRegexLiteral(pickaxe);
+        args.push(`-G${pattern}`);
+      }
     }
     args.push(`--pretty=format:%H${sep}%h${sep}%P${sep}%an${sep}%ae${sep}%at${sep}%s${sep}%D${recSep}`);
     if (opts.filePath && opts.filePath.trim()) {
       args.push('--follow', '--', opts.filePath.trim());
+    } else if (pathSpecs.length > 0) {
+      args.push('--', ...pathSpecs);
     }
     return args;
   };
 
-  if (!query) {
+  if (queryTerms.length === 0) {
     let out = '';
     try {
-      out = await runGit(repoRoot, buildBaseArgs(skip, requestedLimit + 1));
-    } catch {
-      return { commits: [], hasMore: false, nextSkip: skip };
+      out = await runGit(repoRoot, buildBaseArgs(skip, requestedLimit + 1), { timeoutMs: gitTimeoutMs });
+    } catch (err) {
+      if (isEmptyRepoLogError(err)) {
+        return { commits: [], hasMore: false, nextSkip: skip };
+      }
+      throw formatGraphLogError(err, {
+        branch: safeBranch || undefined,
+        pickaxe: pickaxe || undefined,
+        allBranches: opts.allBranches,
+        regex: useRegex,
+      });
     }
     const rawItems = parseCommitLogOutput(out);
     const hasMore = rawItems.length > requestedLimit;
@@ -612,17 +819,28 @@ async function getCommitGraph(
   let curSkip = skip;
   let consumedRawForResult = 0;
   let exhausted = false;
-  const batchSize = 350;
-  const maxScan = 2100;
+  const batchSize = pickaxe ? 120 : 350;
+  const maxScan = pickaxe ? 600 : 2100;
   let totalScanned = 0;
 
   while (matched.length <= requestedLimit && totalScanned < maxScan) {
     let out = '';
     try {
-      out = await runGit(repoRoot, buildBaseArgs(curSkip, batchSize));
-    } catch {
-      exhausted = true;
-      break;
+      out = await runGit(repoRoot, buildBaseArgs(curSkip, batchSize), { timeoutMs: gitTimeoutMs });
+    } catch (err) {
+      if (isEmptyRepoLogError(err)) {
+        exhausted = true;
+        break;
+      }
+      if (matched.length > 0) {
+        break;
+      }
+      throw formatGraphLogError(err, {
+        branch: safeBranch || undefined,
+        pickaxe: pickaxe || undefined,
+        allBranches: opts.allBranches,
+        regex: useRegex,
+      });
     }
     const batch = parseCommitLogOutput(out);
     if (batch.length === 0) {
@@ -638,11 +856,12 @@ async function getCommitGraph(
         item.email,
         item.sha,
         item.shortSha,
+        item.dateStr,
         ...item.refs.map((r) => r.name),
       ]
         .join(' ')
         .toLowerCase();
-      if (hay.includes(query)) {
+      if (queryTerms.every((t) => hay.includes(t))) {
         matched.push(item);
         if (matched.length === requestedLimit) {
           consumedRawForResult = curSkip - skip + i + 1;
@@ -662,7 +881,7 @@ async function getCommitGraph(
   const hasMore = matched.length > requestedLimit || (!exhausted && totalScanned >= maxScan);
   const commits = matched.slice(0, requestedLimit);
   const nextSkip = matched.length >= requestedLimit && consumedRawForResult > 0 ? skip + consumedRawForResult : skip + totalScanned;
-  return { commits, hasMore, nextSkip };
+  return { commits, hasMore, nextSkip, scanned: skip + totalScanned };
 }
 
 function statusFromChange(ch: GitFileChange): TreeFileEntry['status'] {
@@ -1068,7 +1287,7 @@ async function getFileBlame(repoRoot: string, relPath: string): Promise<{ filePa
 
 async function getBranchesTagsStashes(repoRoot: string) {
   const sep = '\x1f';
-  const [refsRaw, mergedRaw, tagsRaw, stashRaw] = await Promise.all([
+  const [refsRaw, mergedRaw, tagsRaw, stashRaw, authorsRaw] = await Promise.all([
     runGit(repoRoot, [
       'for-each-ref',
       '--sort=-committerdate',
@@ -1084,6 +1303,7 @@ async function getBranchesTagsStashes(repoRoot: string) {
       `--format=%(refname:short)${sep}%(objectname)${sep}%(objectname:short)${sep}%(creatordate:unix)${sep}%(subject)`,
     ]).catch(() => ''),
     runGit(repoRoot, ['stash', 'list', `--pretty=format:%gd${sep}%ct${sep}%gs`]).catch(() => ''),
+    runGit(repoRoot, ['shortlog', '-sne', '--all'], { timeoutMs: 8_000 }).catch(() => ''),
   ]);
 
   const mergedSet = new Set(
@@ -1169,7 +1389,22 @@ async function getBranchesTagsStashes(repoRoot: string) {
       };
     });
 
-  return { localBranches, remoteBranches, tags, stashes };
+  const authors: Array<{ name: string; email: string; count: number }> = [];
+  const seenAuthorKeys = new Set<string>();
+  for (const line of authorsRaw.split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(.+?)\s+<([^>]+)>\s*$/);
+    if (!m) continue;
+    const count = Number(m[1]) || 0;
+    const name = m[2].trim();
+    const email = m[3].trim();
+    const key = `${name.toLowerCase()}|${email.toLowerCase()}`;
+    if (!name || seenAuthorKeys.has(key)) continue;
+    seenAuthorKeys.add(key);
+    authors.push({ name, email, count });
+    if (authors.length >= 80) break;
+  }
+
+  return { localBranches, remoteBranches, tags, stashes, authors };
 }
 
 async function getReflogEntries(repoRoot: string, limit = 15) {
@@ -1321,13 +1556,44 @@ async function getFileConflicts(repoRoot: string, relPath: string) {
   };
 }
 
-async function buildInitialSnapshot(preferredPath?: string, initialFile?: string) {
+async function refreshMcpRootsIfSupported(): Promise<void> {
+  try {
+    const caps = server.server.getClientCapabilities();
+    if (!caps?.roots) return;
+    const res = await Promise.race([
+      server.server.listRoots(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+    ]);
+    if (!res || !Array.isArray(res.roots)) return;
+    const nextPaths = res.roots
+      .map((r) => fileUriToLocalPath(r.uri))
+      .filter((p): p is string => Boolean(p));
+    const prevKey = cachedMcpRootPaths.join('|');
+    const nextKey = nextPaths.join('|');
+    if (nextKey !== prevKey) {
+      cachedMcpRootPaths = nextPaths;
+      if (nextPaths.length > 0) {
+        cachedMcpRootsUpdatedAt = Date.now();
+      }
+    }
+  } catch {
+    // Client does not support roots/list or request timed out
+  }
+}
+
+async function buildInitialSnapshot(
+  preferredPath?: string,
+  initialFile?: string,
+  opts?: { remember?: boolean; syncShared?: boolean },
+) {
   let targetDir = preferredPath;
   if (targetDir && fs.existsSync(targetDir)) {
-    const root = await resolveGitRoot(targetDir);
+    const root = findGitRootSync(targetDir) || (await resolveGitRoot(targetDir));
     if (root) targetDir = root;
+  } else if (!targetDir) {
+    await refreshMcpRootsIfSupported();
   }
-  const { repos, activeRepo } = getDiscoveredRepos(targetDir);
+  const { repos, activeRepo } = getDiscoveredRepos(targetDir, opts);
   const { bypassProxy } = getGitPrefs();
   if (!activeRepo) {
     return { repos, overview: null, dev: null, bypassProxy, initialFile: initialFile || null };
@@ -1341,6 +1607,10 @@ const server = new McpServer(
   { name: 'wave-gitless', version: '1.0.0' },
   { capabilities: { resources: {}, tools: {} } },
 );
+
+server.server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
+  await refreshMcpRootsIfSupported();
+});
 
 server.registerResource(
   'Wave GitLess 面板',
@@ -1381,7 +1651,11 @@ server.registerTool(
     _meta: PANE_META,
   },
   async ({ repoPath, initialFile, startDev, devScript }) => {
-    const snap = await buildInitialSnapshot(repoPath, initialFile);
+    const hasExplicitRepo = Boolean(repoPath && repoPath.trim());
+    const snap = await buildInitialSnapshot(repoPath, initialFile, {
+      remember: true,
+      syncShared: hasExplicitRepo,
+    });
     let devNotice = '';
     if (startDev && snap.overview?.repoRoot) {
       try {
@@ -1400,23 +1674,45 @@ server.registerTool(
 
 server.registerTool(
   'app_get_overview',
-  { title: '获取仓库概览', inputSchema: { repoPath: z.string().optional() }, _meta: APP_ONLY_META },
-  async ({ repoPath }) => {
-    const snap = await buildInitialSnapshot(repoPath);
+  {
+    title: '获取仓库概览',
+    inputSchema: {
+      repoPath: z.string().optional(),
+      persist: z.boolean().optional(),
+      followActive: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, persist, followActive }) => {
+    const target = followActive ? undefined : repoPath;
+    const snap = await buildInitialSnapshot(target, undefined, {
+      remember: Boolean(persist),
+      syncShared: Boolean(persist),
+    });
     return { content: [{ type: 'text', text: '完成' }], structuredContent: snap };
+  },
+);
+
+server.registerTool(
+  'app_get_active_repo',
+  { title: '检查当前联动激活仓库（零 Git 开销）', inputSchema: {}, _meta: APP_ONLY_META },
+  async () => {
+    await refreshMcpRootsIfSupported();
+    const { repos, activeRepo } = getDiscoveredRepos(undefined, { remember: false });
+    return { content: [{ type: 'text', text: activeRepo || '' }], structuredContent: { activeRepo: activeRepo || null, repos } };
   },
 );
 
 server.registerTool('app_pick_repo', { title: '选择仓库目录', inputSchema: {}, _meta: APP_ONLY_META }, async () => {
   const picked = await pickMacFolder('请选择本地代码仓库目录');
   if (picked) {
-    const root = await resolveGitRoot(picked);
+    const root = findGitRootSync(picked) || (await resolveGitRoot(picked));
     if (!root) return { isError: true, content: [{ type: 'text', text: `所选目录不是有效的代码仓库：${picked}` }] };
-    rememberPath(DATA_DIR, root);
-    const snap = await buildInitialSnapshot(root);
+    rememberPath(DATA_DIR, root, { syncShared: true });
+    const snap = await buildInitialSnapshot(root, undefined, { remember: false });
     return { content: [{ type: 'text', text: root }], structuredContent: snap };
   }
-  const snap = await buildInitialSnapshot();
+  const snap = await buildInitialSnapshot(undefined, undefined, { remember: false });
   return { content: [{ type: 'text', text: '已取消' }], structuredContent: snap };
 });
 
@@ -1432,13 +1728,38 @@ server.registerTool(
       grep: z.string().optional(),
       author: z.string().optional(),
       pickaxe: z.string().optional(),
+      pickaxeMode: z.enum(['diff', 'count']).optional(),
+      regex: z.boolean().optional(),
+      caseSensitive: z.boolean().optional(),
+      since: z.string().optional(),
+      until: z.string().optional(),
+      noMerges: z.boolean().optional(),
+      pathFilter: z.string().optional(),
       skip: z.number().int().nonnegative().optional(),
       limit: z.number().int().min(1).max(500).optional(),
       filePath: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, allBranches, branch, query, grep, author, pickaxe, skip, limit, filePath }) => {
+  async ({
+    repoPath,
+    allBranches,
+    branch,
+    query,
+    grep,
+    author,
+    pickaxe,
+    pickaxeMode,
+    regex,
+    caseSensitive,
+    since,
+    until,
+    noMerges,
+    pathFilter,
+    skip,
+    limit,
+    filePath,
+  }) => {
     try {
       const data = await getCommitGraph(repoPath, {
         allBranches: allBranches !== false,
@@ -1447,6 +1768,13 @@ server.registerTool(
         grep,
         author,
         pickaxe,
+        pickaxeMode,
+        regex,
+        caseSensitive,
+        since,
+        until,
+        noMerges,
+        pathFilter,
         skip: skip || 0,
         limit: limit || 100,
         filePath,

@@ -126,10 +126,12 @@
         </div>
         <div class="search-wrap">
           <svg class="ic muted" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          <input id="graphSearchInput" type="text" class="search-input" placeholder="快速搜索提交说明、作者、分支或提交号，回车筛选…" />
+          <input id="graphSearchInput" type="text" class="search-input" placeholder="快速搜索提交说明、作者、分支或提交号（空格支持多词），回车筛选…" />
+          <button id="btnGraphSearchClear" type="button" class="search-clear-btn hidden" title="清空快速搜索" aria-label="清空快速搜索">×</button>
         </div>
-        <button id="btnToggleGraphFilters" class="tool-btn" title="展开深度查锅搜索（提交信息 / 作者 / 代码关键词 -S / 指定分支）">
+        <button id="btnToggleGraphFilters" class="tool-btn" title="展开深度查锅检索（提交信息 / 作者 / 代码变更 / 路径 / 分支 / 时间）">
           <span>高级筛选</span>
+          <span id="graphFilterCount" class="filter-count-badge hidden">0</span>
           <span id="graphFilterDot" class="filter-dot hidden"></span>
         </button>
         <button id="btnOpenCompareDrawer" class="tool-btn" title="双分支发版对比（如 master vs base）">
@@ -139,15 +141,70 @@
 
       <!-- 深度查锅高级筛选栏 -->
       <div id="graphAdvancedBar" class="adv-filter-bar hidden">
-        <input id="graphGrepInput" type="text" class="input adv-input" placeholder="提交信息 (--grep)" />
-        <input id="graphAuthorInput" type="text" class="input adv-input" placeholder="作者 (--author)" />
-        <input id="graphPickaxeInput" type="text" class="input adv-input" placeholder="代码变更关键词 (-S)" title="查找某行或某个函数是谁新增或删除的" />
-        <select id="graphBranchFilter" class="input adv-select" aria-label="筛选指定分支">
-          <option value="">默认范围（按左侧切换）</option>
-        </select>
-        <button id="btnGraphAdvApply" class="btn primary xs">检索</button>
-        <button id="btnGraphAdvReset" class="btn ghost xs">清空</button>
+        <div class="adv-row">
+          <input id="graphGrepInput" type="text" class="input adv-input" placeholder="提交信息（默认字面精确匹配）" title="按提交标题或正文筛选，默认字面文本匹配，不会把 [ ] 等字符误当正则" />
+          <input id="graphAuthorInput" type="text" class="input adv-input" list="graphAuthorDatalist" placeholder="作者 / 邮箱（可下拉选择）" title="按提交作者姓名或邮箱筛选" />
+          <datalist id="graphAuthorDatalist"></datalist>
+          <div class="adv-pickaxe-group">
+            <input id="graphPickaxeInput" type="text" class="input adv-pickaxe-input" placeholder="代码变更关键词" title="在历史 Diff 中检索代码改动，默认匹配任意改动行 (-G)" />
+            <select id="graphPickaxeMode" class="adv-mode-select" aria-label="代码检索模式" title="变更行 (-G)：任意增删/修改行包含关键词即命中；增删数 (-S)：仅关键词出现次数增减时命中">
+              <option value="diff">变更行 -G</option>
+              <option value="count">增删数 -S</option>
+            </select>
+          </div>
+          <input id="graphPathInput" type="text" class="input adv-input" placeholder="路径/目录（如 src/api, *.vue）" title="按文件、目录或通配符过滤，多个路径可用逗号分隔" />
+        </div>
+        <div class="adv-row">
+          <div id="graphBranchPicker" class="adv-branch-picker">
+            <button id="btnGraphBranchPicker" type="button" class="input adv-branch-btn" title="按指定本地或远程分支检索（支持搜索全部远程分支）">
+              <span id="graphBranchBtnText" class="truncate">指定分支：默认范围</span>
+              <svg class="ic xs muted" viewBox="0 0 12 12" fill="none"><path d="M3 4.5 6 7.5l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div id="graphBranchPopover" class="adv-branch-popover hidden">
+              <div class="adv-branch-pop-head">
+                <input id="graphBranchPopSearch" type="text" class="input adv-branch-pop-input" placeholder="搜索本地 / 远程分支…" autocomplete="off" />
+              </div>
+              <div id="graphBranchPopList" class="adv-branch-pop-list"></div>
+            </div>
+          </div>
+
+          <div class="adv-date-group" title="按提交时间起止筛选（结束日期含当天 23:59:59）">
+            <select id="graphDatePreset" class="input adv-date-preset" aria-label="快捷时间范围">
+              <option value="">时间快捷</option>
+              <option value="7d">近 7 天</option>
+              <option value="30d">近 30 天</option>
+              <option value="90d">近 90 天</option>
+              <option value="year">今年以来</option>
+            </select>
+            <input id="graphSinceInput" type="date" class="input adv-date-input" aria-label="起始日期" title="起始日期" />
+            <span class="adv-date-sep">~</span>
+            <input id="graphUntilInput" type="date" class="input adv-date-input" aria-label="结束日期" title="结束日期（含当天）" />
+          </div>
+
+          <div class="adv-toggles">
+            <label class="adv-toggle-chip" title="隐藏合并提交 (--no-merges)，减少 Merge 干扰">
+              <input id="graphNoMerges" type="checkbox" />
+              <span>去合并</span>
+            </label>
+            <label class="adv-toggle-chip" title="启用正则表达式模式（默认字面文本匹配，关闭时 [ ] ( ) 等按原字符匹配）">
+              <input id="graphRegexMode" type="checkbox" />
+              <span>正则</span>
+            </label>
+            <label class="adv-toggle-chip" title="区分英文大小写（对提交信息、作者、代码变更统一生效）">
+              <input id="graphCaseSensitive" type="checkbox" />
+              <span>Aa</span>
+            </label>
+          </div>
+
+          <div class="adv-actions">
+            <button id="btnGraphAdvApply" class="btn primary xs">检索</button>
+            <button id="btnGraphAdvReset" class="btn ghost xs">重置</button>
+          </div>
+        </div>
       </div>
+
+      <!-- 已生效检索条件标签条（即使收起高级栏也清晰可见） -->
+      <div id="graphActiveChips" class="active-filter-chips hidden"></div>
 
       <div id="graphWorkspace" class="graph-workspace">
         <div id="graphTopPanel" class="panel graph-panel">

@@ -123,6 +123,7 @@ interface RefsPayload {
   remoteBranches: RemoteBranchItem[];
   tags: Array<{ name: string; sha: string; shortSha: string; relativeDate: string; subject: string }>;
   stashes: Array<{ ref: string; message: string; relativeDate: string }>;
+  authors?: Array<{ name: string; email: string; count: number }>;
 }
 
 interface ReflogEntry {
@@ -217,16 +218,33 @@ const toastBar = el<HTMLElement>('toastBar');
 const scopeAllBtn = el<HTMLButtonElement>('scopeAllBtn');
 const scopeCurrentBtn = el<HTMLButtonElement>('scopeCurrentBtn');
 const graphSearchInput = el<HTMLInputElement>('graphSearchInput');
+const btnGraphSearchClear = el<HTMLButtonElement>('btnGraphSearchClear');
 const btnToggleGraphFilters = el<HTMLButtonElement>('btnToggleGraphFilters');
+const graphFilterCount = el<HTMLSpanElement>('graphFilterCount');
 const graphFilterDot = el<HTMLSpanElement>('graphFilterDot');
 const btnOpenCompareDrawer = el<HTMLButtonElement>('btnOpenCompareDrawer');
 const graphAdvancedBar = el<HTMLElement>('graphAdvancedBar');
 const graphGrepInput = el<HTMLInputElement>('graphGrepInput');
 const graphAuthorInput = el<HTMLInputElement>('graphAuthorInput');
+const graphAuthorDatalist = el<HTMLDataListElement>('graphAuthorDatalist');
 const graphPickaxeInput = el<HTMLInputElement>('graphPickaxeInput');
-const graphBranchFilter = el<HTMLSelectElement>('graphBranchFilter');
+const graphPickaxeMode = el<HTMLSelectElement>('graphPickaxeMode');
+const graphPathInput = el<HTMLInputElement>('graphPathInput');
+const graphBranchPicker = el<HTMLElement>('graphBranchPicker');
+const btnGraphBranchPicker = el<HTMLButtonElement>('btnGraphBranchPicker');
+const graphBranchBtnText = el<HTMLSpanElement>('graphBranchBtnText');
+const graphBranchPopover = el<HTMLElement>('graphBranchPopover');
+const graphBranchPopSearch = el<HTMLInputElement>('graphBranchPopSearch');
+const graphBranchPopList = el<HTMLElement>('graphBranchPopList');
+const graphDatePreset = el<HTMLSelectElement>('graphDatePreset');
+const graphSinceInput = el<HTMLInputElement>('graphSinceInput');
+const graphUntilInput = el<HTMLInputElement>('graphUntilInput');
+const graphNoMerges = el<HTMLInputElement>('graphNoMerges');
+const graphRegexMode = el<HTMLInputElement>('graphRegexMode');
+const graphCaseSensitive = el<HTMLInputElement>('graphCaseSensitive');
 const btnGraphAdvApply = el<HTMLButtonElement>('btnGraphAdvApply');
 const btnGraphAdvReset = el<HTMLButtonElement>('btnGraphAdvReset');
+const graphActiveChips = el<HTMLElement>('graphActiveChips');
 const graphWorkspace = el<HTMLElement>('graphWorkspace');
 const graphTopPanel = el<HTMLElement>('graphTopPanel');
 const graphVerticalResizer = el<HTMLElement>('graphVerticalResizer');
@@ -405,6 +423,12 @@ let compareFileDiffReqSeq = 0;
 let repoSwitchReqSeq = 0;
 let branchSearchTimer: number | null = null;
 let graphAdvancedOpen = false;
+let selectedGraphBranch = '';
+let graphBranchPopOpen = false;
+let graphScannedTotal = 0;
+let graphLastError = '';
+let graphLocalBranchesCache: LocalBranchItem[] = [];
+let graphRemoteBranchesCache: RemoteBranchItem[] = [];
 let commitInlineMode: 'branch' | 'tag' | null = null;
 
 // Lazy tree & search state
@@ -1109,23 +1133,75 @@ function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
   if (snap.notice && !opts?.silent) showToast(snap.notice, Boolean(snap.partialError));
 }
 
+let activeRepoSyncInFlight = false;
+let activeRepoSyncTimer: number | null = null;
+
+function applySyncedSnapshot(snap: InitialSnapshot, opts?: { silentIfSame?: boolean; notifySwitch?: boolean }) {
+  const prevRoot = state.overview?.repoRoot;
+  const nextRoot = snap.overview?.repoRoot;
+  if (nextRoot && prevRoot && nextRoot !== prevRoot) {
+    resetRepoSelections();
+    renderOverview(snap);
+    switchTab(activeTab);
+    if (opts?.notifySwitch && snap.overview?.repoName) {
+      showToast(`已联动切换到项目：${snap.overview.repoName}`);
+    }
+    return;
+  }
+  if (!prevRoot && nextRoot) {
+    renderOverview(snap);
+    switchTab(activeTab);
+    return;
+  }
+  renderOverview(snap, { silent: Boolean(opts?.silentIfSame) });
+}
+
 async function silentRefreshOverview() {
-  const root = state.overview?.repoRoot;
-  if (!root || silentRefreshInFlight) return;
+  if (silentRefreshInFlight) return;
   const now = Date.now();
-  if (now - lastSilentRefreshAt < 2500) return;
+  if (now - lastSilentRefreshAt < 800) return;
   lastSilentRefreshAt = now;
   silentRefreshInFlight = true;
+  const reqId = repoSwitchReqSeq;
   try {
-    const res = await callServerRaw('app_get_overview', { repoPath: root }, { silentError: true });
+    const res = await callServerRaw('app_get_overview', { followActive: true }, { silentError: true });
+    if (reqId !== repoSwitchReqSeq) return;
     if (res && !res.__error && res.overview) {
       const snap = res as unknown as InitialSnapshot;
-      if (snap.overview?.repoRoot === state.overview?.repoRoot) {
-        renderOverview(snap, { silent: true });
-      }
+      applySyncedSnapshot(snap, { silentIfSame: true, notifySwitch: true });
     }
   } finally {
     silentRefreshInFlight = false;
+  }
+}
+
+async function pollActiveRepoOnce() {
+  if (document.visibilityState !== 'visible' || silentRefreshInFlight || activeRepoSyncInFlight) return;
+  activeRepoSyncInFlight = true;
+  const reqId = repoSwitchReqSeq;
+  try {
+    const res = await callServerRaw('app_get_active_repo', {}, { silentError: true });
+    if (reqId !== repoSwitchReqSeq || !res || res.__error) return;
+    const nextRepo = typeof res.activeRepo === 'string' ? res.activeRepo : '';
+    const curRepo = state.overview?.repoRoot || '';
+    if (nextRepo && nextRepo !== curRepo) {
+      const ovRes = await callServerRaw('app_get_overview', { repoPath: nextRepo, persist: false }, { silentError: true });
+      if (reqId !== repoSwitchReqSeq || !ovRes || ovRes.__error || !ovRes.overview) return;
+      applySyncedSnapshot(ovRes as unknown as InitialSnapshot, { silentIfSame: false, notifySwitch: true });
+    }
+  } finally {
+    activeRepoSyncInFlight = false;
+  }
+}
+
+function syncActiveRepoTimer() {
+  if (document.visibilityState === 'visible') {
+    if (activeRepoSyncTimer === null) {
+      activeRepoSyncTimer = window.setInterval(() => void pollActiveRepoOnce(), 2500);
+    }
+  } else if (activeRepoSyncTimer !== null) {
+    window.clearInterval(activeRepoSyncTimer);
+    activeRepoSyncTimer = null;
   }
 }
 
@@ -1622,44 +1698,260 @@ function renderPreCommitWarnings(issues: PreCommitIssue[]) {
 // ============================================================
 // 标签 1：分支图谱、分页加载、节点操作与深度查锅
 // ============================================================
+function formatLocalDateYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function syncGraphScopeUi() {
+  const pinnedBranch = selectedGraphBranch.trim();
+  if (pinnedBranch) {
+    scopeAllBtn.classList.remove('active');
+    scopeCurrentBtn.classList.remove('active');
+    btnGraphBranchPicker.classList.add('has-value');
+    graphBranchBtnText.textContent = `分支：${pinnedBranch}`;
+    btnGraphBranchPicker.title = `当前仅检索分支：${pinnedBranch}（点击切换或恢复默认范围）`;
+  } else {
+    scopeAllBtn.classList.toggle('active', graphAllBranches);
+    scopeCurrentBtn.classList.toggle('active', !graphAllBranches);
+    btnGraphBranchPicker.classList.remove('has-value');
+    graphBranchBtnText.textContent = '指定分支：默认范围';
+    btnGraphBranchPicker.title = '按指定本地或远程分支检索（支持搜索全部远程分支）';
+  }
+}
+
+function closeGraphBranchPopover() {
+  graphBranchPopOpen = false;
+  graphBranchPopover.classList.add('hidden');
+}
+
+function renderGraphBranchPopover() {
+  const q = graphBranchPopSearch.value.trim().toLowerCase();
+  const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+  const matches = (name: string) => terms.length === 0 || terms.every((t) => name.toLowerCase().includes(t));
+
+  const frag = document.createDocumentFragment();
+
+  const makeItem = (value: string, label: string, meta = '') => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `adv-branch-pop-item${selectedGraphBranch === value ? ' active' : ''}`;
+    btn.innerHTML = `<span class="truncate">${escapeHtml(label)}</span>${
+      meta ? `<span class="adv-branch-pop-meta">${escapeHtml(meta)}</span>` : ''
+    }`;
+    btn.addEventListener('click', () => {
+      selectedGraphBranch = value;
+      closeGraphBranchPopover();
+      updateGraphFilterIndicator();
+      void loadCommitGraph(false);
+    });
+    return btn;
+  };
+
+  if (!q) {
+    frag.appendChild(makeItem('', '默认范围（按左侧全部分支 / 当前分支）'));
+  }
+
+  const locals = graphLocalBranchesCache.filter((b) => matches(b.name));
+  if (locals.length > 0) {
+    const sec = document.createElement('div');
+    sec.className = 'adv-branch-pop-sec';
+    sec.textContent = `本地分支 (${locals.length})`;
+    frag.appendChild(sec);
+    for (const b of locals) {
+      frag.appendChild(makeItem(b.name, b.name, b.current ? '当前' : b.relativeDate));
+    }
+  }
+
+  const remotes = graphRemoteBranchesCache.filter((b) => matches(b.name));
+  if (remotes.length > 0) {
+    const sec = document.createElement('div');
+    sec.className = 'adv-branch-pop-sec';
+    sec.textContent = `远程分支 (${remotes.length})`;
+    frag.appendChild(sec);
+    const maxShow = q ? 200 : 120;
+    for (const rb of remotes.slice(0, maxShow)) {
+      frag.appendChild(makeItem(rb.name, rb.name, rb.relativeDate));
+    }
+    if (remotes.length > maxShow) {
+      const more = document.createElement('div');
+      more.className = 'adv-branch-pop-sec';
+      more.textContent = `还有 ${remotes.length - maxShow} 个远程分支，请输入关键词精准过滤`;
+      frag.appendChild(more);
+    }
+  }
+
+  if (locals.length === 0 && remotes.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-hint';
+    empty.style.padding = '12px 8px';
+    empty.textContent =
+      graphLocalBranchesCache.length === 0 && graphRemoteBranchesCache.length === 0
+        ? '正在加载分支列表…'
+        : '没有匹配的分支';
+    frag.appendChild(empty);
+  }
+
+  graphBranchPopList.innerHTML = '';
+  graphBranchPopList.appendChild(frag);
+}
+
+function clearCommitInspector(hintText = '点击上方任意提交节点，查看改动文件与代码差异') {
+  commitDetailReqSeq += 1;
+  selectedCommit = null;
+  lastCommitDiffText = '';
+  commitInlineMode = null;
+  commitDetailTitle.textContent = hintText;
+  btnCopyCommitSha.classList.add('hidden');
+  btnAiReviewCommit.classList.add('hidden');
+  commitActionBar.classList.add('hidden');
+  commitInlineForm.classList.add('hidden');
+  commitMetaBar.classList.add('hidden');
+  commitFileTree.innerHTML = '';
+  commitDiffView.className = 'diff-view empty';
+  commitDiffView.textContent = hintText;
+}
+
+function resetGraphFilters() {
+  graphSearchInput.value = '';
+  graphGrepInput.value = '';
+  graphAuthorInput.value = '';
+  graphPickaxeInput.value = '';
+  graphPickaxeMode.value = 'diff';
+  graphPathInput.value = '';
+  selectedGraphBranch = '';
+  graphDatePreset.value = '';
+  graphSinceInput.value = '';
+  graphUntilInput.value = '';
+  graphNoMerges.checked = false;
+  graphRegexMode.checked = false;
+  graphCaseSensitive.checked = false;
+  graphBranchPopSearch.value = '';
+  closeGraphBranchPopover();
+  updateGraphFilterIndicator();
+}
+
 function updateGraphFilterIndicator() {
-  const active = Boolean(
-    graphGrepInput.value.trim() ||
-      graphAuthorInput.value.trim() ||
-      graphPickaxeInput.value.trim() ||
-      graphBranchFilter.value.trim(),
-  );
-  graphFilterDot.classList.toggle('hidden', !active);
+  btnGraphSearchClear.classList.toggle('hidden', !graphSearchInput.value);
+  syncGraphScopeUi();
+
+  const chips: Array<{ label: string; clear: () => void }> = [];
+  const qVal = graphSearchInput.value.trim();
+  const grepVal = graphGrepInput.value.trim();
+  const authorVal = graphAuthorInput.value.trim();
+  const pickaxeVal = graphPickaxeInput.value.trim();
+  const pathVal = graphPathInput.value.trim();
+  const branchVal = selectedGraphBranch.trim();
+  const sinceVal = graphSinceInput.value.trim();
+  const untilVal = graphUntilInput.value.trim();
+
+  if (qVal) {
+    chips.push({ label: `快搜: ${qVal}`, clear: () => { graphSearchInput.value = ''; } });
+  }
+  if (branchVal) {
+    chips.push({ label: `分支: ${branchVal}`, clear: () => { selectedGraphBranch = ''; } });
+  }
+  if (grepVal) {
+    chips.push({ label: `提交信息: ${grepVal}`, clear: () => { graphGrepInput.value = ''; } });
+  }
+  if (authorVal) {
+    chips.push({ label: `作者: ${authorVal}`, clear: () => { graphAuthorInput.value = ''; } });
+  }
+  if (pickaxeVal) {
+    const modeTag = graphPickaxeMode.value === 'count' ? '-S' : '-G';
+    chips.push({ label: `代码(${modeTag}): ${pickaxeVal}`, clear: () => { graphPickaxeInput.value = ''; } });
+  }
+  if (pathVal) {
+    chips.push({ label: `路径: ${pathVal}`, clear: () => { graphPathInput.value = ''; } });
+  }
+  if (sinceVal || untilVal) {
+    const rangeText = sinceVal && untilVal ? `${sinceVal} ~ ${untilVal}` : sinceVal ? `${sinceVal} 起` : `至 ${untilVal}`;
+    chips.push({
+      label: `时间: ${rangeText}`,
+      clear: () => {
+        graphSinceInput.value = '';
+        graphUntilInput.value = '';
+        graphDatePreset.value = '';
+      },
+    });
+  }
+  if (graphNoMerges.checked) {
+    chips.push({ label: '隐藏合并提交', clear: () => { graphNoMerges.checked = false; } });
+  }
+  if (graphRegexMode.checked) {
+    chips.push({ label: '正则模式', clear: () => { graphRegexMode.checked = false; } });
+  }
+  if (graphCaseSensitive.checked) {
+    chips.push({ label: '区分大小写', clear: () => { graphCaseSensitive.checked = false; } });
+  }
+
+  const advCount = chips.length - (qVal ? 1 : 0);
+  graphFilterCount.textContent = String(advCount);
+  graphFilterCount.classList.toggle('hidden', advCount <= 0);
+  graphFilterDot.classList.add('hidden');
+
+  if (chips.length === 0) {
+    graphActiveChips.classList.add('hidden');
+    graphActiveChips.innerHTML = '';
+    return;
+  }
+
+  graphActiveChips.classList.remove('hidden');
+  graphActiveChips.innerHTML = '';
+  const lbl = document.createElement('span');
+  lbl.className = 'active-filter-label';
+  lbl.textContent = '已生效条件：';
+  graphActiveChips.appendChild(lbl);
+
+  for (const item of chips) {
+    const chip = document.createElement('span');
+    chip.className = 'filter-chip';
+    chip.title = item.label;
+    const textSpan = document.createElement('span');
+    textSpan.className = 'filter-chip-text';
+    textSpan.textContent = item.label;
+    const xBtn = document.createElement('button');
+    xBtn.type = 'button';
+    xBtn.className = 'filter-chip-x';
+    xBtn.textContent = '×';
+    xBtn.title = `移除「${item.label}」`;
+    xBtn.addEventListener('click', () => {
+      item.clear();
+      updateGraphFilterIndicator();
+      void loadCommitGraph(false);
+    });
+    chip.appendChild(textSpan);
+    chip.appendChild(xBtn);
+    graphActiveChips.appendChild(chip);
+  }
+
+  const clearAllBtn = document.createElement('button');
+  clearAllBtn.type = 'button';
+  clearAllBtn.className = 'filter-chip-clear-all';
+  clearAllBtn.textContent = '全部清除';
+  clearAllBtn.addEventListener('click', () => {
+    resetGraphFilters();
+    void loadCommitGraph(false);
+  });
+  graphActiveChips.appendChild(clearAllBtn);
 }
 
 function populateGraphBranchFilter(refs: RefsPayload) {
-  const prev = graphBranchFilter.value;
-  graphBranchFilter.innerHTML = '<option value="">默认范围（按左侧切换）</option>';
-
-  if (refs.localBranches.length > 0) {
-    const grp = document.createElement('optgroup');
-    grp.label = '本地分支';
-    for (const b of refs.localBranches) {
-      const opt = document.createElement('option');
-      opt.value = b.name;
-      opt.textContent = b.current ? `${b.name} (当前)` : b.name;
-      grp.appendChild(opt);
-    }
-    graphBranchFilter.appendChild(grp);
-  }
-  if (refs.remoteBranches.length > 0) {
-    const grp = document.createElement('optgroup');
-    grp.label = '远程分支';
-    for (const rb of refs.remoteBranches.slice(0, 80)) {
-      const opt = document.createElement('option');
-      opt.value = rb.name;
-      opt.textContent = rb.name;
-      grp.appendChild(opt);
-    }
-    graphBranchFilter.appendChild(grp);
+  graphLocalBranchesCache = refs.localBranches || [];
+  graphRemoteBranchesCache = refs.remoteBranches || [];
+  if (graphBranchPopOpen) {
+    renderGraphBranchPopover();
   }
 
-  if (prev) graphBranchFilter.value = prev;
+  graphAuthorDatalist.innerHTML = '';
+  for (const a of refs.authors || []) {
+    const opt = document.createElement('option');
+    opt.value = a.name;
+    opt.label = `${a.name} <${a.email}> (${a.count} 次提交)`;
+    graphAuthorDatalist.appendChild(opt);
+  }
 }
 
 let refsLoadedAt = 0;
@@ -1776,8 +2068,33 @@ function isGraphSearchFiltered(): boolean {
     graphSearchInput.value.trim() ||
       graphGrepInput.value.trim() ||
       graphAuthorInput.value.trim() ||
-      graphPickaxeInput.value.trim(),
+      graphPickaxeInput.value.trim() ||
+      graphPathInput.value.trim() ||
+      graphSinceInput.value.trim() ||
+      graphUntilInput.value.trim() ||
+      graphNoMerges.checked,
   );
+}
+
+function hasAnyGraphFilter(): boolean {
+  return isGraphSearchFiltered() || Boolean(selectedGraphBranch.trim());
+}
+
+function highlightMatchText(text: string, terms: string[], caseSensitive: boolean): string {
+  if (!text) return '';
+  const cleanTerms = Array.from(new Set(terms.map((t) => t.trim()).filter((t) => t.length > 0)));
+  if (cleanTerms.length === 0) return escapeHtml(text);
+  cleanTerms.sort((a, b) => b.length - a.length);
+  const pattern = cleanTerms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  try {
+    const re = new RegExp(`(${pattern})`, caseSensitive ? 'g' : 'gi');
+    const parts = text.split(re);
+    return parts
+      .map((part, idx) => (idx % 2 === 1 ? `<mark class="search-hl">${escapeHtml(part)}</mark>` : escapeHtml(part)))
+      .join('');
+  } catch {
+    return escapeHtml(text);
+  }
 }
 
 function selectGraphCommitBySha(sha: string) {
@@ -1800,8 +2117,72 @@ function selectGraphCommitBySha(sha: string) {
 }
 
 function renderGraphRows() {
+  if (graphLastError && loadedCommits.length === 0) {
+    graphList.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'graph-feedback-box is-error';
+    const msg = document.createElement('div');
+    msg.className = 'graph-feedback-msg';
+    msg.textContent = graphLastError;
+    const acts = document.createElement('div');
+    acts.className = 'graph-feedback-actions';
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn secondary xs';
+    retryBtn.textContent = '重试';
+    retryBtn.addEventListener('click', () => void loadCommitGraph(false));
+    acts.appendChild(retryBtn);
+    if (hasAnyGraphFilter()) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn ghost xs';
+      resetBtn.textContent = '重置筛选';
+      resetBtn.addEventListener('click', () => {
+        resetGraphFilters();
+        void loadCommitGraph(false);
+      });
+      acts.appendChild(resetBtn);
+    }
+    box.appendChild(msg);
+    box.appendChild(acts);
+    graphList.appendChild(box);
+    return;
+  }
+
   if (loadedCommits.length === 0) {
-    graphList.innerHTML = '<div class="empty-hint">没有匹配的提交记录</div>';
+    graphList.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'graph-feedback-box';
+    const msg = document.createElement('div');
+    msg.className = 'graph-feedback-msg';
+    msg.textContent = graphHasMore
+      ? `已扫描最近 ${graphScannedTotal} 条提交，暂未找到匹配记录，可继续向更早历史检索`
+      : '没有匹配的提交记录';
+    box.appendChild(msg);
+    const acts = document.createElement('div');
+    acts.className = 'graph-feedback-actions';
+    if (graphHasMore) {
+      const contBtn = document.createElement('button');
+      contBtn.type = 'button';
+      contBtn.className = 'btn primary xs';
+      contBtn.textContent = graphLoadingMore ? '正在扫描…' : '继续扫描更早提交';
+      contBtn.disabled = graphLoadingMore;
+      contBtn.addEventListener('click', () => void loadCommitGraph(true));
+      acts.appendChild(contBtn);
+    }
+    if (hasAnyGraphFilter()) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn ghost xs';
+      resetBtn.textContent = '重置筛选';
+      resetBtn.addEventListener('click', () => {
+        resetGraphFilters();
+        void loadCommitGraph(false);
+      });
+      acts.appendChild(resetBtn);
+    }
+    if (acts.childElementCount > 0) box.appendChild(acts);
+    graphList.appendChild(box);
     return;
   }
 
@@ -1831,6 +2212,19 @@ function renderGraphRows() {
 
   const rowBySha = new Map<string, HTMLElement>();
   const commitBySha = new Map<string, GitCommitItem>();
+  const quickTerms = graphSearchInput.value
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const subjectHlTerms = [
+    ...quickTerms,
+    ...(!graphRegexMode.checked && graphGrepInput.value.trim() ? [graphGrepInput.value.trim()] : []),
+  ];
+  const authorHlTerms = [
+    ...quickTerms,
+    ...(!graphRegexMode.checked && graphAuthorInput.value.trim() ? [graphAuthorInput.value.trim()] : []),
+  ];
+  const hlCaseSensitive = graphCaseSensitive.checked && quickTerms.length === 0;
 
   loadedCommits.forEach((c, idx) => {
     const node = layout.nodes[idx];
@@ -1870,11 +2264,15 @@ function renderGraphRows() {
     }`;
     row.innerHTML = `<div class="graph-content">${
       refsHtml ? `<div class="graph-refs">${refsHtml}</div>` : ''
-    }${mergeHtml}<span class="graph-subject truncate">${escapeHtml(
+    }${mergeHtml}<span class="graph-subject truncate">${highlightMatchText(
       c.subject,
-    )}</span><div class="graph-meta"><span>${escapeHtml(c.author)}</span><span>${escapeHtml(
-      c.relativeDate,
-    )}</span><span class="graph-sha">${c.shortSha}</span></div></div>`;
+      subjectHlTerms,
+      hlCaseSensitive,
+    )}</span><div class="graph-meta"><span>${highlightMatchText(
+      c.author,
+      authorHlTerms,
+      hlCaseSensitive,
+    )}</span><span>${escapeHtml(c.relativeDate)}</span><span class="graph-sha">${c.shortSha}</span></div></div>`;
 
     rowBySha.set(c.sha, row);
     commitBySha.set(c.sha, c);
@@ -2027,9 +2425,10 @@ function renderGraphRows() {
   const footer = document.createElement('div');
   footer.className = 'load-more-bar';
   const countSpan = document.createElement('span');
+  const scanPrefix = graphSearchInput.value.trim() && graphScannedTotal > loadedCommits.length ? `已扫描 ${graphScannedTotal} 条，命中 ` : '';
   countSpan.textContent = graphHasMore
-    ? `已加载 ${loadedCommits.length} 条提交`
-    : `已全部加载（共 ${loadedCommits.length} 条提交）`;
+    ? `${scanPrefix}${loadedCommits.length} 条提交`
+    : `${scanPrefix}已全部加载（共 ${loadedCommits.length} 条提交）`;
   footer.appendChild(countSpan);
 
   if (graphHasMore) {
@@ -2054,16 +2453,21 @@ async function loadCommitGraph(append = false) {
   const reqId = ++graphReqSeq;
   graphLoadedForRepo = root;
   updateGraphFilterIndicator();
+  const hasPickaxe = Boolean(graphPickaxeInput.value.trim());
 
   if (!append) {
     graphSkip = 0;
     graphHasMore = false;
     graphLoadingMore = false;
+    graphScannedTotal = 0;
+    graphLastError = '';
     loadedCommits = [];
-    graphList.innerHTML = '<div class="empty-hint">正在计算分支拓扑关系…</div>';
+    graphList.innerHTML = `<div class="empty-hint">${
+      hasPickaxe ? '正在检索代码变更历史（大仓库可能需数秒）…' : '正在计算分支拓扑关系…'
+    }</div>`;
   } else {
     graphLoadingMore = true;
-    const moreBtn = graphList.querySelector<HTMLButtonElement>('.load-more-bar button');
+    const moreBtn = graphList.querySelector<HTMLButtonElement>('.load-more-bar button, .graph-feedback-actions button.primary');
     if (moreBtn) {
       moreBtn.textContent = '正在加载…';
       moreBtn.disabled = true;
@@ -2072,22 +2476,50 @@ async function loadCommitGraph(append = false) {
 
   let succeeded = false;
   try {
-    const data = await callServer('app_get_graph', {
-      repoPath: root,
-      allBranches: graphAllBranches,
-      branch: graphBranchFilter.value.trim() || undefined,
-      query: graphSearchInput.value.trim() || undefined,
-      grep: graphGrepInput.value.trim() || undefined,
-      author: graphAuthorInput.value.trim() || undefined,
-      pickaxe: graphPickaxeInput.value.trim() || undefined,
-      skip: graphSkip,
-      limit: 100,
-    });
-    if (!data || reqId !== graphReqSeq || state.overview?.repoRoot !== root) return;
+    const res = await callServerRaw(
+      'app_get_graph',
+      {
+        repoPath: root,
+        allBranches: graphAllBranches,
+        branch: selectedGraphBranch.trim() || undefined,
+        query: graphSearchInput.value.trim() || undefined,
+        grep: graphGrepInput.value.trim() || undefined,
+        author: graphAuthorInput.value.trim() || undefined,
+        pickaxe: graphPickaxeInput.value.trim() || undefined,
+        pickaxeMode: graphPickaxeMode.value === 'count' ? 'count' : 'diff',
+        regex: graphRegexMode.checked || undefined,
+        caseSensitive: graphCaseSensitive.checked || undefined,
+        since: graphSinceInput.value.trim() || undefined,
+        until: graphUntilInput.value.trim() || undefined,
+        noMerges: graphNoMerges.checked || undefined,
+        pathFilter: graphPathInput.value.trim() || undefined,
+        skip: graphSkip,
+        limit: 100,
+      },
+      { silentError: true },
+    );
+    if (reqId !== graphReqSeq || state.overview?.repoRoot !== root) return;
 
-    const incoming = (data.commits as GitCommitItem[] | undefined) || [];
-    graphHasMore = Boolean(data.hasMore);
-    graphSkip = typeof data.nextSkip === 'number' ? data.nextSkip : graphSkip + incoming.length;
+    if (!res || typeof res.__error === 'string') {
+      const errMsg = (res && typeof res.__error === 'string' ? res.__error : '') || '提交历史检索失败';
+      graphLoadingMore = false;
+      if (!append) {
+        graphLastError = errMsg;
+        loadedCommits = [];
+        graphHasMore = false;
+        renderGraphRows();
+        clearCommitInspector('检索未成功，请调整筛选条件后重试');
+      } else {
+        showToast(errMsg, true);
+      }
+      return;
+    }
+
+    const incoming = (res.commits as GitCommitItem[] | undefined) || [];
+    graphHasMore = Boolean(res.hasMore);
+    graphSkip = typeof res.nextSkip === 'number' ? res.nextSkip : graphSkip + incoming.length;
+    graphScannedTotal = typeof res.scanned === 'number' ? res.scanned : graphSkip;
+    graphLastError = '';
 
     if (!append) {
       loadedCommits = incoming;
@@ -2105,24 +2537,38 @@ async function loadCommitGraph(append = false) {
     graphLoadingMore = false;
     renderGraphRows();
 
-    if (!append && !selectedCommit && loadedCommits[0]) {
-      selectedCommit = loadedCommits[0];
-      const firstRow = graphList.querySelector('.graph-row');
-      firstRow?.classList.add('selected');
-      const firstNode = graphList.querySelector(`.graph-node[data-sha="${loadedCommits[0].sha}"]`);
-      firstNode?.classList.add('is-selected');
-      void openCommitInspector(loadedCommits[0]);
+    if (!append) {
+      if (loadedCommits.length === 0) {
+        clearCommitInspector(graphHasMore ? '当前扫描范围暂无命中，可点击上方按钮继续向更早提交检索' : '没有匹配的提交记录');
+      } else {
+        const stillExists = selectedCommit ? loadedCommits.find((c) => c.sha === selectedCommit?.sha) : undefined;
+        const target = stillExists || loadedCommits[0];
+        selectedCommit = target;
+        graphList.querySelectorAll('.graph-row.selected').forEach((n) => n.classList.remove('selected'));
+        graphList.querySelectorAll('.graph-node.is-selected').forEach((n) => n.classList.remove('is-selected'));
+        const targetRow = graphList.querySelector<HTMLElement>(`.graph-row[data-sha="${target.sha}"]`);
+        const targetNode = graphList.querySelector<SVGGElement>(`.graph-node[data-sha="${target.sha}"]`);
+        targetRow?.classList.add('selected');
+        targetNode?.classList.add('is-selected');
+        if (!stillExists) {
+          void openCommitInspector(target);
+        }
+      }
+    } else if (!selectedCommit && loadedCommits[0]) {
+      const target = loadedCommits[0];
+      selectedCommit = target;
+      const targetRow = graphList.querySelector<HTMLElement>(`.graph-row[data-sha="${target.sha}"]`);
+      const targetNode = graphList.querySelector<SVGGElement>(`.graph-node[data-sha="${target.sha}"]`);
+      targetRow?.classList.add('selected');
+      targetNode?.classList.add('is-selected');
+      void openCommitInspector(target);
     }
   } finally {
     if (reqId === graphReqSeq) {
       const wasLoadingMore = graphLoadingMore;
       graphLoadingMore = false;
-      if (append && !succeeded && wasLoadingMore && loadedCommits.length > 0) {
-        const moreBtn = graphList.querySelector<HTMLButtonElement>('.load-more-bar button');
-        if (moreBtn) {
-          moreBtn.textContent = '加载更多 (+100)';
-          moreBtn.disabled = false;
-        }
+      if (append && !succeeded && wasLoadingMore) {
+        renderGraphRows();
       }
     }
   }
@@ -3533,11 +3979,20 @@ btnRefreshEl.addEventListener('click', async () => {
   refsLoadedForRepo = '';
   reflogLoadedForRepo = '';
   dirEntriesCache.clear();
-  const data = await callServer('app_get_overview', { repoPath: state.overview?.repoRoot });
+  const prevRoot = state.overview?.repoRoot;
+  const data = await callServer('app_get_overview', { followActive: true });
   if (data) {
-    renderOverview(data as unknown as InitialSnapshot);
-    switchTab(activeTab);
-    showToast('仓库状态已刷新');
+    const snap = data as unknown as InitialSnapshot;
+    if (snap.overview?.repoRoot && prevRoot && snap.overview.repoRoot !== prevRoot) {
+      resetRepoSelections();
+      renderOverview(snap);
+      switchTab(activeTab);
+      showToast(`已联动切换到项目：${snap.overview.repoName}`);
+    } else {
+      renderOverview(snap);
+      switchTab(activeTab);
+      showToast('仓库状态已刷新');
+    }
   }
 });
 
@@ -3568,6 +4023,12 @@ function resetRepoSelections() {
   dirEntriesCache.clear();
   treeSearchFiles = null;
   treeFilterInput.value = '';
+  graphLocalBranchesCache = [];
+  graphRemoteBranchesCache = [];
+  graphAuthorDatalist.innerHTML = '';
+  graphLastError = '';
+  graphScannedTotal = 0;
+  resetGraphFilters();
   graphLoadedForRepo = '';
   treeLoadedForRepo = '';
   refsLoadedForRepo = '';
@@ -3589,7 +4050,7 @@ repoSelect.addEventListener('change', async () => {
   if (!targetRepo) return;
   const reqId = ++repoSwitchReqSeq;
   resetRepoSelections();
-  const data = await callServer('app_get_overview', { repoPath: targetRepo });
+  const data = await callServer('app_get_overview', { repoPath: targetRepo, persist: true });
   if (data && reqId === repoSwitchReqSeq) {
     renderOverview(data as unknown as InitialSnapshot);
     switchTab(activeTab);
@@ -3599,42 +4060,119 @@ repoSelect.addEventListener('change', async () => {
 // Graph filters & scroll-to-load-more
 scopeAllBtn.addEventListener('click', () => {
   graphAllBranches = true;
-  scopeAllBtn.classList.add('active');
-  scopeCurrentBtn.classList.remove('active');
+  selectedGraphBranch = '';
+  closeGraphBranchPopover();
+  updateGraphFilterIndicator();
   void loadCommitGraph(false);
 });
 scopeCurrentBtn.addEventListener('click', () => {
   graphAllBranches = false;
-  scopeCurrentBtn.classList.add('active');
-  scopeAllBtn.classList.remove('active');
+  selectedGraphBranch = '';
+  closeGraphBranchPopover();
+  updateGraphFilterIndicator();
   void loadCommitGraph(false);
 });
+graphSearchInput.addEventListener('input', () => {
+  btnGraphSearchClear.classList.toggle('hidden', !graphSearchInput.value);
+});
 graphSearchInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') void loadCommitGraph(false);
+  if (e.key === 'Enter') {
+    void loadCommitGraph(false);
+  } else if (e.key === 'Escape' && graphSearchInput.value) {
+    graphSearchInput.value = '';
+    updateGraphFilterIndicator();
+    void loadCommitGraph(false);
+  }
+});
+btnGraphSearchClear.addEventListener('click', () => {
+  graphSearchInput.value = '';
+  updateGraphFilterIndicator();
+  void loadCommitGraph(false);
+  graphSearchInput.focus();
 });
 btnToggleGraphFilters.addEventListener('click', () => {
   graphAdvancedOpen = !graphAdvancedOpen;
   graphAdvancedBar.classList.toggle('hidden', !graphAdvancedOpen);
-  if (graphAdvancedOpen && state.overview?.repoRoot) {
+  if (!graphAdvancedOpen) {
+    closeGraphBranchPopover();
+  } else if (state.overview?.repoRoot) {
     void ensureRefsLoaded(state.overview.repoRoot);
   }
 });
-btnGraphAdvApply.addEventListener('click', () => void loadCommitGraph(false));
-btnGraphAdvReset.addEventListener('click', () => {
-  graphGrepInput.value = '';
-  graphAuthorInput.value = '';
-  graphPickaxeInput.value = '';
-  graphBranchFilter.value = '';
-  graphSearchInput.value = '';
+btnGraphBranchPicker.addEventListener('click', (e) => {
+  e.stopPropagation();
+  graphBranchPopOpen = !graphBranchPopOpen;
+  graphBranchPopover.classList.toggle('hidden', !graphBranchPopOpen);
+  if (graphBranchPopOpen) {
+    graphBranchPopSearch.value = '';
+    renderGraphBranchPopover();
+    if (state.overview?.repoRoot && refsLoadedForRepo !== state.overview.repoRoot) {
+      void ensureRefsLoaded(state.overview.repoRoot);
+    }
+    window.setTimeout(() => graphBranchPopSearch.focus(), 20);
+  }
+});
+graphBranchPopSearch.addEventListener('input', () => renderGraphBranchPopover());
+graphBranchPopSearch.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeGraphBranchPopover();
+    btnGraphBranchPicker.focus();
+  } else if (e.key === 'Enter') {
+    const firstItem = graphBranchPopList.querySelector<HTMLButtonElement>('.adv-branch-pop-item');
+    firstItem?.click();
+  }
+});
+document.addEventListener('click', (e) => {
+  if (graphBranchPopOpen && !graphBranchPicker.contains(e.target as Node)) {
+    closeGraphBranchPopover();
+  }
+});
+graphDatePreset.addEventListener('change', () => {
+  const val = graphDatePreset.value;
+  if (!val) return;
+  const now = new Date();
+  const today = formatLocalDateYmd(now);
+  if (val === 'year') {
+    graphSinceInput.value = `${now.getFullYear()}-01-01`;
+    graphUntilInput.value = today;
+  } else {
+    const days = val === '7d' ? 7 : val === '30d' ? 30 : 90;
+    const start = new Date(now.getTime() - days * 86400_000);
+    graphSinceInput.value = formatLocalDateYmd(start);
+    graphUntilInput.value = today;
+  }
   updateGraphFilterIndicator();
   void loadCommitGraph(false);
 });
-[graphGrepInput, graphAuthorInput, graphPickaxeInput].forEach((inp) => {
+[graphSinceInput, graphUntilInput].forEach((inp) => {
+  inp.addEventListener('change', () => {
+    graphDatePreset.value = '';
+    updateGraphFilterIndicator();
+    void loadCommitGraph(false);
+  });
+});
+graphPickaxeMode.addEventListener('change', () => {
+  updateGraphFilterIndicator();
+  if (graphPickaxeInput.value.trim()) {
+    void loadCommitGraph(false);
+  }
+});
+[graphNoMerges, graphRegexMode, graphCaseSensitive].forEach((chk) => {
+  chk.addEventListener('change', () => {
+    updateGraphFilterIndicator();
+    void loadCommitGraph(false);
+  });
+});
+btnGraphAdvApply.addEventListener('click', () => void loadCommitGraph(false));
+btnGraphAdvReset.addEventListener('click', () => {
+  resetGraphFilters();
+  void loadCommitGraph(false);
+});
+[graphGrepInput, graphAuthorInput, graphPickaxeInput, graphPathInput].forEach((inp) => {
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') void loadCommitGraph(false);
   });
 });
-graphBranchFilter.addEventListener('change', () => void loadCommitGraph(false));
 
 graphList.addEventListener('scroll', () => {
   if (!graphHasMore || graphLoadingMore) return;
@@ -4430,13 +4968,21 @@ btnAiCommit.addEventListener('click', async () => {
   showToast('已发送改动审查请求到当前对话');
 });
 
-// Window focus & visibility silent refresh
+// Window focus & visibility silent refresh + lightweight active-project sync
 window.addEventListener('focus', () => void silentRefreshOverview());
 document.addEventListener('visibilitychange', () => {
+  syncActiveRepoTimer();
   if (document.visibilityState === 'visible') {
     void silentRefreshOverview();
   }
 });
+window.addEventListener('pagehide', () => {
+  if (activeRepoSyncTimer !== null) {
+    window.clearInterval(activeRepoSyncTimer);
+    activeRepoSyncTimer = null;
+  }
+});
+syncActiveRepoTimer();
 
 const devPanel = initDevPanel({
   getActiveRepoRoot: () => state.overview?.repoRoot,
@@ -4451,7 +4997,7 @@ const devPanel = initDevPanel({
   switchToRepo: async (repoRoot: string) => {
     const reqId = ++repoSwitchReqSeq;
     resetRepoSelections();
-    const data = await callServer('app_get_overview', { repoPath: repoRoot });
+    const data = await callServer('app_get_overview', { repoPath: repoRoot, persist: true });
     if (data && reqId === repoSwitchReqSeq) {
       renderOverview(data as unknown as InitialSnapshot);
       switchTab(activeTab);
@@ -4509,7 +5055,7 @@ async function init() {
   }
 
   if (!state.overview) {
-    const data = await callServer('app_get_overview', {});
+    const data = await callServer('app_get_overview', { followActive: true });
     if (data) {
       renderOverview(data as unknown as InitialSnapshot);
       switchTab('graph');

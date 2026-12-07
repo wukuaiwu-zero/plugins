@@ -8,9 +8,19 @@ const execFileAsync = promisify(execFile);
 
 export interface PersistedState {
   activePath?: string;
+  activeUpdatedAt?: number;
   recentPaths: string[];
   extra?: Record<string, unknown>;
 }
+
+export interface HostWorkspaceRecord {
+  workspacePath: string;
+  workspacePaths: string[];
+  conversationId?: string;
+  updatedAt: number;
+}
+
+export const SHARED_HOST_WORKSPACE_FILE = path.join(os.homedir(), '.gemini', 'data', 'wave-host-workspace.json');
 
 export function parseArgValue(prefix: string): string | undefined {
   for (const arg of process.argv.slice(2)) {
@@ -35,6 +45,7 @@ export function loadState(dataDir: string): PersistedState {
       const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Partial<PersistedState>;
       return {
         activePath: typeof parsed.activePath === 'string' ? parsed.activePath : undefined,
+        activeUpdatedAt: typeof parsed.activeUpdatedAt === 'number' ? parsed.activeUpdatedAt : undefined,
         recentPaths: Array.isArray(parsed.recentPaths)
           ? parsed.recentPaths.filter((p): p is string => typeof p === 'string' && fs.existsSync(p))
           : [],
@@ -78,16 +89,99 @@ export function saveState(dataDir: string, state: PersistedState): void {
   );
 }
 
-export function rememberPath(dataDir: string, targetPath: string): PersistedState {
+export function rememberPath(
+  dataDir: string,
+  targetPath: string,
+  opts?: { updatedAt?: number; syncShared?: boolean },
+): PersistedState {
   const resolved = path.resolve(targetPath);
   const state = loadState(dataDir);
-  if (state.activePath === resolved && state.recentPaths[0] === resolved) {
+  const nextTs = typeof opts?.updatedAt === 'number' ? opts.updatedAt : Date.now();
+  const changed =
+    state.activePath !== resolved ||
+    state.recentPaths[0] !== resolved ||
+    (state.activeUpdatedAt || 0) < nextTs;
+  if (!changed) {
     return state;
   }
   state.activePath = resolved;
+  state.activeUpdatedAt = Math.max(state.activeUpdatedAt || 0, nextTs);
   state.recentPaths = [resolved, ...state.recentPaths.filter((p) => p !== resolved)].slice(0, 12);
   saveState(dataDir, state);
+  if (opts?.syncShared) {
+    writeHostWorkspace(dataDir, {
+      workspacePath: resolved,
+      workspacePaths: [resolved],
+      updatedAt: state.activeUpdatedAt,
+    });
+  }
   return state;
+}
+
+function readWorkspaceJson(filePath: string): HostWorkspaceRecord | undefined {
+  try {
+    if (!fs.existsSync(filePath)) return undefined;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<HostWorkspaceRecord>;
+    const list = Array.isArray(raw.workspacePaths)
+      ? raw.workspacePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0 && fs.existsSync(p))
+      : [];
+    const primary =
+      typeof raw.workspacePath === 'string' && raw.workspacePath.trim() && fs.existsSync(raw.workspacePath)
+        ? path.resolve(raw.workspacePath)
+        : list[0]
+          ? path.resolve(list[0])
+          : undefined;
+    if (!primary) return undefined;
+    const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
+    return {
+      workspacePath: primary,
+      workspacePaths: Array.from(new Set([primary, ...list.map((p) => path.resolve(p))])),
+      conversationId: typeof raw.conversationId === 'string' ? raw.conversationId : undefined,
+      updatedAt,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeHostWorkspace(dataDir: string, rec: HostWorkspaceRecord): void {
+  const payload = JSON.stringify(rec, null, 2);
+  try {
+    atomicWriteFileSync(path.join(dataDir, 'host-workspace.json'), payload);
+  } catch {
+    // ignore
+  }
+  try {
+    atomicWriteFileSync(SHARED_HOST_WORKSPACE_FILE, payload);
+  } catch {
+    // ignore
+  }
+}
+
+export function readLatestHostWorkspace(dataDir: string): HostWorkspaceRecord | undefined {
+  const localRec = readWorkspaceJson(path.join(dataDir, 'host-workspace.json'));
+  const sharedRec = readWorkspaceJson(SHARED_HOST_WORKSPACE_FILE);
+  if (!localRec) return sharedRec;
+  if (!sharedRec) return localRec;
+  return sharedRec.updatedAt > localRec.updatedAt ? sharedRec : localRec;
+}
+
+export function fileUriToLocalPath(uri: string): string | undefined {
+  const raw = (uri || '').trim();
+  if (!raw) return undefined;
+  if (!raw.startsWith('file://')) {
+    return fs.existsSync(raw) ? path.resolve(raw) : undefined;
+  }
+  try {
+    const parsed = new URL(raw);
+    let p = decodeURIComponent(parsed.pathname);
+    if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(p)) {
+      p = p.slice(1);
+    }
+    return p && fs.existsSync(p) ? path.resolve(p) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function discoverCandidateFolders(predicate: (dir: string) => boolean): string[] {

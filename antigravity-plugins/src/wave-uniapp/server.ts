@@ -5,6 +5,7 @@ import { spawn, execFile, ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { RootsListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   getDataDir,
@@ -12,6 +13,8 @@ import {
   saveState,
   atomicWriteFileSync,
   rememberPath,
+  readLatestHostWorkspace,
+  fileUriToLocalPath,
   discoverCandidateFolders,
   pickMacFolder,
   revealInFinder,
@@ -810,15 +813,65 @@ function buildSpawnSpec(
   return { command: nodeBin, args: [entry], cwd: ctx, expectedOutDir: outDir, env };
 }
 
-function getDiscoveredProjects(preferredPath?: string): {
+let cachedMcpRootPaths: string[] = [];
+let cachedMcpRootsUpdatedAt = 0;
+
+function findUniAppRootSync(dir?: string): string | undefined {
+  if (!dir || !fs.existsSync(dir)) return undefined;
+  let cur = path.resolve(dir);
+  try {
+    if (!fs.statSync(cur).isDirectory()) cur = path.dirname(cur);
+  } catch {
+    return undefined;
+  }
+  for (let i = 0; i < 12; i += 1) {
+    if (isUniAppDir(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function getDiscoveredProjects(
+  preferredPath?: string,
+  opts?: { remember?: boolean; syncShared?: boolean },
+): {
   projects: UniAppProject[];
   activeProject?: UniAppProject;
 } {
   const st = loadState(DATA_DIR);
+  const hostWs = readLatestHostWorkspace(DATA_DIR);
   const candidates = new Set<string>();
-  if (preferredPath && fs.existsSync(preferredPath)) candidates.add(path.resolve(preferredPath));
-  if (st.activePath && fs.existsSync(st.activePath)) candidates.add(st.activePath);
-  for (const r of st.recentPaths) candidates.add(r);
+
+  const resolvedPreferred = findUniAppRootSync(preferredPath);
+  if (resolvedPreferred) candidates.add(resolvedPreferred);
+
+  let hostUniRoot: string | undefined;
+  if (hostWs) {
+    for (const p of hostWs.workspacePaths) {
+      const root = findUniAppRootSync(p);
+      if (root) {
+        if (!hostUniRoot) hostUniRoot = root;
+        candidates.add(root);
+      }
+    }
+  }
+
+  let mcpUniRoot: string | undefined;
+  for (const p of cachedMcpRootPaths) {
+    const root = findUniAppRootSync(p);
+    if (root) {
+      if (!mcpUniRoot) mcpUniRoot = root;
+      candidates.add(root);
+    }
+  }
+
+  const stateActive = st.activePath && isUniAppDir(st.activePath) ? path.resolve(st.activePath) : undefined;
+  if (stateActive) candidates.add(stateActive);
+  for (const r of st.recentPaths) {
+    if (fs.existsSync(r)) candidates.add(path.resolve(r));
+  }
   for (const d of discoverCandidateFolders(isUniAppDir)) candidates.add(d);
 
   const projects: UniAppProject[] = [];
@@ -828,10 +881,38 @@ function getDiscoveredProjects(preferredPath?: string): {
   }
 
   let activeProject: UniAppProject | undefined;
-  if (preferredPath) activeProject = projects.find((p) => p.rootDir === path.resolve(preferredPath));
-  if (!activeProject && st.activePath) activeProject = projects.find((p) => p.rootDir === st.activePath);
-  if (!activeProject) activeProject = projects[0];
-  if (activeProject) rememberPath(DATA_DIR, activeProject.rootDir);
+  if (resolvedPreferred) {
+    activeProject = projects.find((p) => p.rootDir === resolvedPreferred);
+    if (activeProject && opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeProject.rootDir, { syncShared: Boolean(opts?.syncShared) });
+    }
+    return { projects, activeProject };
+  }
+
+  const stateTs = stateActive ? st.activeUpdatedAt || 0 : 0;
+  const hostTs = hostUniRoot ? hostWs?.updatedAt || 0 : 0;
+  const mcpTs = mcpUniRoot ? cachedMcpRootsUpdatedAt : 0;
+
+  if (mcpUniRoot && mcpTs > stateTs && mcpTs >= hostTs) {
+    activeProject = projects.find((p) => p.rootDir === mcpUniRoot);
+    if (activeProject && opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeProject.rootDir, { updatedAt: mcpTs });
+    }
+  } else if (hostUniRoot && (!stateActive || hostTs > stateTs)) {
+    activeProject = projects.find((p) => p.rootDir === hostUniRoot);
+    if (activeProject && opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeProject.rootDir, { updatedAt: hostTs });
+    }
+  } else if (stateActive) {
+    activeProject = projects.find((p) => p.rootDir === stateActive);
+  }
+
+  if (!activeProject) {
+    activeProject = projects[0];
+    if (activeProject && opts?.remember !== false) {
+      rememberPath(DATA_DIR, activeProject.rootDir);
+    }
+  }
 
   return { projects, activeProject };
 }
@@ -1661,8 +1742,36 @@ async function createAntigravityConversation(promptText: string, title?: string)
   return data.conversation?.id || '';
 }
 
-async function buildSnapshot(preferredPath?: string) {
-  const { projects, activeProject } = getDiscoveredProjects(preferredPath);
+async function refreshMcpRootsIfSupported(): Promise<void> {
+  try {
+    const caps = server.server.getClientCapabilities();
+    if (!caps?.roots) return;
+    const res = await Promise.race([
+      server.server.listRoots(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+    ]);
+    if (!res || !Array.isArray(res.roots)) return;
+    const nextPaths = res.roots
+      .map((r) => fileUriToLocalPath(r.uri))
+      .filter((p): p is string => Boolean(p));
+    const prevKey = cachedMcpRootPaths.join('|');
+    const nextKey = nextPaths.join('|');
+    if (nextKey !== prevKey) {
+      cachedMcpRootPaths = nextPaths;
+      if (nextPaths.length > 0) {
+        cachedMcpRootsUpdatedAt = Date.now();
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function buildSnapshot(preferredPath?: string, opts?: { remember?: boolean; syncShared?: boolean }) {
+  if (!preferredPath) {
+    await refreshMcpRootsIfSupported();
+  }
+  const { projects, activeProject } = getDiscoveredProjects(preferredPath, opts);
   const liveConflicts = activeProject ? await detectGitConflicts(activeProject.rootDir) : [];
   const diagnostics = lastDiagnostics.length > 0 ? lastDiagnostics : liveConflicts;
   const envStatus = activeProject ? await inspectProjectEnv(activeProject.rootDir, DATA_DIR) : null;
@@ -1827,6 +1936,10 @@ const server = new McpServer(
   { capabilities: { resources: {}, tools: {} } },
 );
 
+server.server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
+  await refreshMcpRootsIfSupported();
+});
+
 server.registerResource(
   'Wave UniApp UI',
   APP_URI,
@@ -1862,7 +1975,8 @@ server.registerTool(
     _meta: PANE_META,
   },
   async ({ projectPath }) => {
-    const snap = await buildSnapshot(projectPath);
+    const hasExplicit = Boolean(projectPath && projectPath.trim());
+    const snap = await buildSnapshot(projectPath, { remember: true, syncShared: hasExplicit });
     const summary = snap.activeProject
       ? `已打开 Wave UniApp 面板：${snap.activeProject.displayName} (${snap.activeProject.modeLabel}，分支=${snap.envStatus?.gitBranch || '未知'})`
       : '已打开 Wave UniApp 面板（尚未选定 uni-app 工程）。';
@@ -2051,8 +2165,21 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ projectPath }) => {
-    const snap = await buildSnapshot(projectPath);
+    const snap = await buildSnapshot(projectPath, { remember: false });
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: snap };
+  },
+);
+
+server.registerTool(
+  'app_get_active_project',
+  { title: 'Get active linked uni-app project', inputSchema: {}, _meta: APP_ONLY_META },
+  async () => {
+    await refreshMcpRootsIfSupported();
+    const { activeProject } = getDiscoveredProjects(undefined, { remember: false });
+    return {
+      content: [{ type: 'text', text: activeProject?.rootDir || '' }],
+      structuredContent: { activeRoot: activeProject?.rootDir || null },
+    };
   },
 );
 
@@ -2074,8 +2201,8 @@ server.registerTool(
     lastDiagnostics = [];
     wgtLastError = undefined;
     wgtLastCancelled = false;
-    rememberPath(DATA_DIR, resolved);
-    const snap = await buildSnapshot(resolved);
+    rememberPath(DATA_DIR, resolved, { syncShared: true });
+    const snap = await buildSnapshot(resolved, { remember: false });
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: snap };
   },
 );
@@ -2087,9 +2214,9 @@ server.registerTool('app_pick_project', { title: 'Pick project', inputSchema: {}
     lastDiagnostics = [];
     wgtLastError = undefined;
     wgtLastCancelled = false;
-    rememberPath(DATA_DIR, picked);
+    rememberPath(DATA_DIR, picked, { syncShared: true });
   }
-  const snap = await buildSnapshot(picked);
+  const snap = await buildSnapshot(picked, { remember: false });
   return { content: [{ type: 'text', text: picked || 'cancelled' }], structuredContent: snap };
 });
 

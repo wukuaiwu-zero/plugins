@@ -1,0 +1,18 @@
+{
+  "wave-gitless-workspace-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/sync-workspace.sh",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./hooks/sync-workspace.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}
