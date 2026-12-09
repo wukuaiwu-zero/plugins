@@ -5,7 +5,6 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { computeCommitGraph, renderCommitGraphSvg } from './graph';
-import { initDevPanel, DevRunnerSnapshot } from './devPanel';
 import { renderParsedDiff } from './diffView';
 
 interface GitFileChange {
@@ -33,7 +32,6 @@ interface RepoOverview {
 interface InitialSnapshot {
   repos: string[];
   overview: RepoOverview | null;
-  dev?: DevRunnerSnapshot | null;
   bypassProxy?: boolean;
   initialFile: string | null;
   notice?: string;
@@ -1107,7 +1105,6 @@ function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
     changesBadge.classList.add('zero');
     btnAiGenCommitMsg.classList.add('hidden');
     btnAiCommit.classList.add('hidden');
-    devPanel.render(null);
     return;
   }
 
@@ -1122,12 +1119,6 @@ function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
       refsLoadedForRepo = '';
       dirEntriesCache.clear();
     }
-  }
-
-  if (snap.dev !== undefined) {
-    devPanel.render(snap.dev);
-  } else if (!opts?.silent) {
-    void devPanel.probeOrWarnStaleBackend();
   }
 
   if (snap.notice && !opts?.silent) showToast(snap.notice, Boolean(snap.partialError));
@@ -4984,27 +4975,6 @@ window.addEventListener('pagehide', () => {
 });
 syncActiveRepoTimer();
 
-const devPanel = initDevPanel({
-  getActiveRepoRoot: () => state.overview?.repoRoot,
-  canSendMessage: () => canSendMessage,
-  callServer,
-  callServerRaw,
-  showToast,
-  copyText: copyToClipboard,
-  sendMessage: async (text: string) => {
-    await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
-  },
-  switchToRepo: async (repoRoot: string) => {
-    const reqId = ++repoSwitchReqSeq;
-    resetRepoSelections();
-    const data = await callServer('app_get_overview', { repoPath: repoRoot, persist: true });
-    if (data && reqId === repoSwitchReqSeq) {
-      renderOverview(data as unknown as InitialSnapshot);
-      switchTab(activeTab);
-    }
-  },
-});
-
 // 必须在 connect() 之前注册通知回调
 app.ontoolresult = (result) => {
   if (result.structuredContent) {
@@ -5042,7 +5012,6 @@ async function init() {
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   canSendMessage = Boolean(app.getHostCapabilities()?.message);
-  devPanel.refreshCapabilities();
   btnCompareAiReport.classList.toggle('hidden', !canSendMessage);
   btnPreCommitAi.classList.toggle('hidden', !canSendMessage);
   if (state.overview) {

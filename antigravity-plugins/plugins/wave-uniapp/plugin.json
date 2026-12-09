@@ -2,11 +2,11 @@
   "name": "wave-uniapp",
   "displayName": "Wave UniApp",
   "version": "1.0.0",
-  "description": "免开 HBuilderX 的 macOS uni-app 全能控制面板：H5 预览与局域网离线扫码、测试/正式 WGT 一键打包与随时取消还原、manifest.json JSONC 版本号递增、产物健康体检与体积对比、环境体检及微信小程序一键编译。",
+  "description": "免开 HBuilderX 的 macOS uni-app 与通用前端项目控制面板：支持「UniApp 构建」（H5 预览、离线扫码、测试/正式 WGT 一键打包与体检、小程序编译）与「项目运行」（不限 Git / 不限框架，一键运行任意含 package.json 项目的开发服务）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Wave UniApp 面板，帮我启动当前项目的 H5 浏览器与手机扫码预览",
     "用 Wave UniApp 把当前 uni-app 项目一键打包成 WGT 资源包并校验体积",
-    "检查当前 uni-app 项目的编译报错并帮我修复"
+    "打开 Wave UniApp 的「项目运行」页签，一键启动当前前端项目的开发服务"
   ]
 }

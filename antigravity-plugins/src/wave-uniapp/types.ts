@@ -1,6 +1,9 @@
 export type BuildEnvProfile = 'default' | 'test' | 'prod';
 export type UniAppMode = 'cli-vite' | 'cli-webpack' | 'hbx-vue3' | 'hbx-vue2';
 export type PackageManager = 'pnpm' | 'yarn' | 'npm';
+export type DevRunnerPackageManager = 'pnpm' | 'yarn' | 'npm' | 'bun';
+export type DevStatus = 'stopped' | 'starting' | 'running' | 'error';
+export type PanelTabMode = 'uniapp' | 'runner';
 export type WgtStage = 'idle' | 'switching_branch' | 'compiling' | 'zipping' | 'restoring';
 
 export const DEFAULT_WGT_FILENAME_TEMPLATE = '${appid}.wgt';
@@ -127,6 +130,60 @@ export interface EnvHealthReport {
   issues: EnvHealthIssue[];
 }
 
+export interface RunningProjectItem {
+  projectRoot: string;
+  projectName: string;
+  packageManager: DevRunnerPackageManager;
+  script: string;
+  status: DevStatus;
+  url: string | null;
+  pid: number | null;
+  startedAt: number | null;
+}
+
+export interface RunnerProjectSummary {
+  rootDir: string;
+  name: string;
+  dirName: string;
+  packageManager: DevRunnerPackageManager;
+  scriptsCount: number;
+  defaultScript: string | null;
+  status: DevStatus;
+  activeScript: string | null;
+  url: string | null;
+}
+
+export interface DevRunnerSnapshot {
+  projectRoot: string;
+  projectName: string;
+  packageManager: DevRunnerPackageManager;
+  hasPackageJson: boolean;
+  scripts: string[];
+  scriptMap: Record<string, string>;
+  defaultScript: string | null;
+  activeScript: string;
+  status: DevStatus;
+  url: string | null;
+  lanUrl: string | null;
+  lanIps: string[];
+  pid: number | null;
+  startedAt: number | null;
+  exitCode: number | null;
+  errorSummary: string | null;
+  autoOpenBrowser: boolean;
+  logs: string;
+  lastOutputLine: string | null;
+  lastUpdatedAt: number | null;
+  runningProjects: RunningProjectItem[];
+}
+
+export interface RunnerPanelState {
+  projects: RunnerProjectSummary[];
+  activeProjectRoot: string | null;
+  dev: DevRunnerSnapshot | null;
+  runningCount: number;
+}
+
 export interface UniSnapshot {
   projects: UniAppProject[];
   activeProject: UniAppProject | null;
@@ -168,6 +225,8 @@ export interface UniSnapshot {
   };
   settings: UniAppSettings;
   logs: string;
+  runner?: RunnerPanelState;
+  initialTab?: PanelTabMode;
 }
 
 export interface UniRuntimePoll {
@@ -191,6 +250,7 @@ export interface UniRuntimePoll {
   diagnostics: BuildDiagnostic[];
   pendingBackup: boolean;
   logs: string;
+  runnerRunningCount?: number;
 }
 
 export function formatBytes(bytes: number): string {

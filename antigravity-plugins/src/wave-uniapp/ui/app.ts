@@ -5,9 +5,11 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { renderQrSvg } from './qrcode';
+import { initRunnerPanel } from './runnerPanel';
 import {
   DEFAULT_WGT_FILENAME_TEMPLATE,
   EnvHealthIssue,
+  PanelTabMode,
   UniRuntimePoll,
   UniSnapshot,
   WgtRecord,
@@ -18,6 +20,12 @@ import {
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 const modeBadge = el<HTMLSpanElement>('modeBadge');
+const tabUniapp = el<HTMLButtonElement>('tabUniapp');
+const tabRunner = el<HTMLButtonElement>('tabRunner');
+const uniappTabDot = el<HTMLSpanElement>('uniappTabDot');
+const runnerTabBadge = el<HTMLSpanElement>('runnerTabBadge');
+const uniappView = el<HTMLElement>('uniappView');
+const runnerView = el<HTMLElement>('runnerView');
 const projectSelect = el<HTMLSelectElement>('projectSelect');
 const btnSettings = el<HTMLButtonElement>('btnSettings');
 const btnRefresh = el<HTMLButtonElement>('btnRefresh');
@@ -129,6 +137,7 @@ const cfgAutoFinder = el<HTMLInputElement>('cfgAutoFinder');
 const cfgRestoreBranch = el<HTMLInputElement>('cfgRestoreBranch');
 
 let currentState: UniSnapshot | null = null;
+let activeTab: PanelTabMode = 'uniapp';
 let pollTimer: number | null = null;
 let pollIntervalMs = 0;
 let desiredPollIntervalMs = 0;
@@ -637,17 +646,24 @@ function renderState(snap: UniSnapshot) {
   const active = snap.activeProject;
   const env = snap.envStatus;
 
-  if (active) {
+  if (activeTab === 'runner') {
+    modeBadge.textContent = '通用运行 · 无需 Git';
+    modeBadge.className = 'badge';
+  } else if (active) {
     modeBadge.textContent = active.modeLabel;
     modeBadge.className = 'badge';
+  } else {
+    modeBadge.textContent = '未选择项目';
+    modeBadge.className = 'badge muted';
+  }
+
+  if (active) {
     projectMeta.classList.remove('hidden');
     metaAppId.textContent = active.manifest.appid;
     metaVersion.textContent = `v${active.manifest.versionName} (${active.manifest.versionCode})`;
     metaPath.textContent = active.rootDir;
     metaPath.title = active.rootDir;
   } else {
-    modeBadge.textContent = '未选择项目';
-    modeBadge.className = 'badge muted';
     projectMeta.classList.add('hidden');
   }
 
@@ -1009,6 +1025,10 @@ function renderState(snap: UniSnapshot) {
   const slowPoll = !fastPoll && h5.status === 'running';
   desiredPollIntervalMs = fastPoll ? 1200 : slowPoll ? 3000 : 0;
   logLiveDot.classList.toggle('hidden', desiredPollIntervalMs === 0);
+  uniappTabDot.classList.toggle('hidden', !(fastPoll || slowPoll));
+  if (snap.runner) {
+    runnerPanel.render(snap.runner);
+  }
   syncTimers();
 }
 
@@ -1087,6 +1107,9 @@ async function pollRuntimeOnce() {
     };
 
     renderState(merged);
+    if (typeof runtime.runnerRunningCount === 'number') {
+      updateRunnerTabBadge(runtime.runnerRunningCount);
+    }
 
     if (
       (wasWgtBuilding && !runtime.wgt.building) ||
@@ -1129,7 +1152,7 @@ let activeProjectSyncInFlight = false;
 let activeProjectSyncTimer: number | null = null;
 
 async function syncActiveProjectOnce(opts?: { silentToast?: boolean }) {
-  if (document.hidden || activeProjectSyncInFlight) return;
+  if (document.hidden || activeProjectSyncInFlight || activeTab !== 'uniapp') return;
   activeProjectSyncInFlight = true;
   try {
     const res = await app.callServerTool({ name: 'app_get_active_project', arguments: {} });
@@ -1180,6 +1203,7 @@ document.addEventListener('visibilitychange', () => {
 
 const cleanupAllTimers = () => {
   clearRuntimeTimers();
+  runnerPanel.dispose();
   if (activeProjectSyncTimer !== null) {
     window.clearInterval(activeProjectSyncTimer);
     activeProjectSyncTimer = null;
@@ -1202,7 +1226,11 @@ btnRefresh.addEventListener('click', () => {
   void btnRefresh.offsetWidth;
   btnRefresh.classList.add('spinning');
   window.setTimeout(() => btnRefresh.classList.remove('spinning'), 600);
-  void callTool('app_get_state', {});
+  if (activeTab === 'runner') {
+    void runnerPanel.refresh();
+  } else {
+    void callTool('app_get_state', {});
+  }
 });
 btnSettings.addEventListener('click', () => setSettingsOpen(!settingsPanel.open));
 btnCloseSettings.addEventListener('click', () => setSettingsOpen(false));
@@ -1429,16 +1457,46 @@ el<HTMLButtonElement>('btnSaveSettings').addEventListener('click', async () => {
   }
 });
 
-async function sendFixRequestToAi() {
-  if (!currentState) return;
-  const projectLabel = currentState.activeProject?.rootDir || '';
-  const projectName = currentState.activeProject?.displayName || 'uni-app';
-  const diagText = currentState.diagnostics
-    .map((d) => `- [${d.kind}] ${d.filePath || ''}${d.line ? `:${d.line}` : ''}: ${d.summary}`)
-    .join('\n');
-  const tail = (currentState.logs || '').slice(-2500);
-  const promptText = `请帮我检查并修复 uni-app 项目 (${projectLabel}) 的编译问题：\n\n诊断摘要：\n${diagText || '(见下方日志)'}\n\n日志片段：\n\`\`\`\n${tail}\n\`\`\``;
+function updateRunnerTabBadge(count: number) {
+  if (count > 0) {
+    runnerTabBadge.textContent = String(count);
+    runnerTabBadge.classList.remove('hidden');
+  } else {
+    runnerTabBadge.textContent = '0';
+    runnerTabBadge.classList.add('hidden');
+  }
+}
 
+function switchModeTab(tab: PanelTabMode, opts?: { skipRefresh?: boolean }) {
+  activeTab = tab;
+  const isUni = tab === 'uniapp';
+  tabUniapp.classList.toggle('active', isUni);
+  tabUniapp.setAttribute('aria-selected', String(isUni));
+  tabRunner.classList.toggle('active', !isUni);
+  tabRunner.setAttribute('aria-selected', String(!isUni));
+  uniappView.classList.toggle('hidden', !isUni);
+  runnerView.classList.toggle('hidden', isUni);
+  runnerPanel.setTabActive(!isUni);
+
+  if (!isUni) {
+    modeBadge.textContent = '通用运行 · 无需 Git';
+    modeBadge.className = 'badge';
+    if (!opts?.skipRefresh) {
+      void runnerPanel.refresh();
+    }
+  } else if (currentState?.activeProject) {
+    modeBadge.textContent = currentState.activeProject.modeLabel;
+    modeBadge.className = 'badge';
+  } else {
+    modeBadge.textContent = '未选择项目';
+    modeBadge.className = 'badge muted';
+  }
+}
+
+tabUniapp.addEventListener('click', () => switchModeTab('uniapp'));
+tabRunner.addEventListener('click', () => switchModeTab('runner'));
+
+async function sendPromptToAi(title: string, promptText: string) {
   if (canSendMessage) {
     try {
       await app.sendMessage({
@@ -1450,12 +1508,12 @@ async function sendFixRequestToAi() {
     } catch {
       // Fall through to clipboard fallback if host rejects message
     }
-  } else if (currentState.hostBridge?.canCreateConversation) {
+  } else if (currentState?.hostBridge?.canCreateConversation) {
     try {
       const res = await app.callServerTool({
         name: 'app_create_ai_fix_conversation',
         arguments: {
-          title: `修复 ${projectName} 编译报错`,
+          title,
           prompt: promptText,
         },
       });
@@ -1476,11 +1534,57 @@ async function sendFixRequestToAi() {
   }
 }
 
+async function sendFixRequestToAi() {
+  if (!currentState) return;
+  const projectLabel = currentState.activeProject?.rootDir || '';
+  const projectName = currentState.activeProject?.displayName || 'uni-app';
+  const diagText = currentState.diagnostics
+    .map((d) => `- [${d.kind}] ${d.filePath || ''}${d.line ? `:${d.line}` : ''}: ${d.summary}`)
+    .join('\n');
+  const tail = (currentState.logs || '').slice(-2500);
+  const promptText = `请帮我检查并修复 uni-app 项目 (${projectLabel}) 的编译问题：\n\n诊断摘要：\n${diagText || '(见下方日志)'}\n\n日志片段：\n\`\`\`\n${tail}\n\`\`\``;
+  await sendPromptToAi(`修复 ${projectName} 编译报错`, promptText);
+}
+
+const runnerPanel = initRunnerPanel({
+  callServerTool: (name, args) =>
+    app.callServerTool({ name, arguments: args }) as Promise<{
+      isError?: boolean;
+      content?: Array<{ type: string; text?: string }>;
+      structuredContent?: Record<string, unknown>;
+    }>,
+  showToast,
+  copyToClipboard,
+  sendAiFix: sendPromptToAi,
+  getAiButtonMeta: () => {
+    const canCreateConv = Boolean(currentState?.hostBridge?.canCreateConversation);
+    return {
+      label: canSendMessage
+        ? '✦ 发给 AI 排错'
+        : canCreateConv
+          ? '✦ 新建 AI 对话排错'
+          : '✦ 复制报错给 AI',
+      title: canSendMessage
+        ? '直接发送运行日志到当前对话'
+        : canCreateConv
+          ? '创建新的 AI 对话并自动提交报错日志'
+          : '复制报错诊断提示词，粘贴到任意 AI 对话即可排查',
+    };
+  },
+  onRunningCountChanged: updateRunnerTabBadge,
+});
+
 btnFixDiagAi.addEventListener('click', () => void sendFixRequestToAi());
 btnSendErrorAi.addEventListener('click', () => void sendFixRequestToAi());
 
 app.ontoolresult = (result) => {
-  if (result.structuredContent) renderState(result.structuredContent as unknown as UniSnapshot);
+  if (result.structuredContent) {
+    const snap = result.structuredContent as unknown as UniSnapshot;
+    renderState(snap);
+    if (snap.initialTab) {
+      switchModeTab(snap.initialTab, { skipRefresh: true });
+    }
+  }
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -1506,10 +1610,15 @@ async function init() {
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   canSendMessage = Boolean(app.getHostCapabilities()?.message);
+  runnerPanel.refreshCapabilities();
   if (currentState) {
     renderState(currentState);
   } else {
-    await callTool('app_get_state', {});
+    const res = await callTool('app_get_state', {});
+    const snap = res?.structuredContent as unknown as UniSnapshot | undefined;
+    if (snap?.initialTab) {
+      switchModeTab(snap.initialTab, { skipRefresh: true });
+    }
   }
 }
 

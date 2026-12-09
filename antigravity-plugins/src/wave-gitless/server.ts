@@ -18,7 +18,6 @@ import {
   copyTextToSystemClipboard,
   parseArgValue,
 } from '../shared/workspace';
-import { DevRunnerManager } from './devRunner';
 import { generateCommitMessage } from './aiCommit';
 import {
   CONFLICT_CODES,
@@ -39,18 +38,14 @@ import {
 const APP_URI = 'ui://wave-gitless/app.html';
 const DATA_DIR = getDataDir('wave-gitless');
 const UI_HTML_PATH = parseArgValue('--ui_html=') || path.resolve(__dirname, '..', 'ui', 'app.html');
-const devRunner = new DevRunnerManager(DATA_DIR);
 
 let shuttingDown = false;
 function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  void devRunner.stopAll(1200).finally(() => {
-    process.exit(code);
-  });
+  process.exit(code);
 }
 
-process.on('exit', () => devRunner.stopAllSync());
 process.on('SIGTERM', () => shutdown(0));
 process.on('SIGINT', () => shutdown(0));
 process.on('SIGHUP', () => shutdown(0));
@@ -1596,11 +1591,10 @@ async function buildInitialSnapshot(
   const { repos, activeRepo } = getDiscoveredRepos(targetDir, opts);
   const { bypassProxy } = getGitPrefs();
   if (!activeRepo) {
-    return { repos, overview: null, dev: null, bypassProxy, initialFile: initialFile || null };
+    return { repos, overview: null, bypassProxy, initialFile: initialFile || null };
   }
   const overview = await getRepoOverview(activeRepo);
-  const dev = devRunner.buildSnapshot(activeRepo);
-  return { repos, overview, dev, bypassProxy, initialFile: initialFile || null };
+  return { repos, overview, bypassProxy, initialFile: initialFile || null };
 }
 
 const server = new McpServer(
@@ -1641,32 +1635,21 @@ server.registerTool(
   'open_gitless_panel',
   {
     title: 'Wave GitLess',
-    description: '打开 Wave GitLess 可视化面板（分支图谱、目录懒加载与逐行追溯、并排差异与 Hunk 级控制、双分支发版对比、冲突拆弹器、提交前质检与 Reflog 恢复、一键 npm run dev）。',
+    description: '打开 Wave GitLess 可视化面板（分支图谱、目录懒加载与逐行追溯、并排差异与 Hunk 级控制、双分支发版对比、冲突拆弹器、提交前质检与 Reflog 恢复）。',
     inputSchema: {
       repoPath: z.string().optional().describe('可选：代码仓库根目录路径'),
       initialFile: z.string().optional().describe('可选：打开后直接查看逐行追溯的相对文件路径'),
-      startDev: z.boolean().optional().describe('可选：打开面板后立即一键启动 npm run dev'),
-      devScript: z.string().optional().describe('可选：配合 startDev 指定要运行的 npm script（默认 dev）'),
     },
     _meta: PANE_META,
   },
-  async ({ repoPath, initialFile, startDev, devScript }) => {
+  async ({ repoPath, initialFile }) => {
     const hasExplicitRepo = Boolean(repoPath && repoPath.trim());
     const snap = await buildInitialSnapshot(repoPath, initialFile, {
       remember: true,
       syncShared: hasExplicitRepo,
     });
-    let devNotice = '';
-    if (startDev && snap.overview?.repoRoot) {
-      try {
-        snap.dev = await devRunner.start(snap.overview.repoRoot, devScript);
-        devNotice = `，已启动 npm run ${snap.dev.activeScript}`;
-      } catch (err) {
-        devNotice = `，启动开发服务失败：${formatErrorMessage(err)}`;
-      }
-    }
     const summary = snap.overview
-      ? `已打开 Wave GitLess：${snap.overview.repoName}（当前分支 ${snap.overview.branch}，共 ${snap.overview.changes.length} 处改动${devNotice}）`
+      ? `已打开 Wave GitLess：${snap.overview.repoName}（当前分支 ${snap.overview.branch}，共 ${snap.overview.changes.length} 处改动）`
       : '已打开 Wave GitLess（暂未检测到代码仓库）。';
     return { content: [{ type: 'text', text: summary }], structuredContent: snap };
   },
@@ -2485,90 +2468,6 @@ server.registerTool(
       const rawMsg = (e.stderr || e.stdout || e.message || String(err)).trim();
       return { isError: true, content: [{ type: 'text', text: localizeGitError(rawMsg, { bypassProxy: effectiveBypassForError }) }] };
     }
-  },
-);
-
-server.registerTool(
-  'app_dev_status',
-  {
-    title: '获取开发服务状态',
-    inputSchema: { repoPath: z.string() },
-    _meta: APP_ONLY_META,
-  },
-  async ({ repoPath }) => {
-    const dev = devRunner.buildSnapshot(repoPath);
-    return { content: [{ type: 'text', text: '完成' }], structuredContent: { dev } };
-  },
-);
-
-server.registerTool(
-  'app_dev_start',
-  {
-    title: '一键运行 npm run dev',
-    inputSchema: {
-      repoPath: z.string(),
-      script: z.string().optional(),
-      autoOpenBrowser: z.boolean().optional(),
-    },
-    _meta: APP_ONLY_META,
-  },
-  async ({ repoPath, script, autoOpenBrowser }) => {
-    try {
-      const dev = await devRunner.start(repoPath, script, autoOpenBrowser);
-      const notice = `已启动 npm run ${dev.activeScript}`;
-      return { content: [{ type: 'text', text: notice }], structuredContent: { dev, notice } };
-    } catch (err) {
-      return { isError: true, content: [{ type: 'text', text: formatErrorMessage(err) }] };
-    }
-  },
-);
-
-server.registerTool(
-  'app_dev_stop',
-  {
-    title: '停止开发服务',
-    inputSchema: { repoPath: z.string() },
-    _meta: APP_ONLY_META,
-  },
-  async ({ repoPath }) => {
-    const dev = await devRunner.stop(repoPath);
-    const notice = `已停止 npm run ${dev.activeScript}`;
-    return { content: [{ type: 'text', text: notice }], structuredContent: { dev, notice } };
-  },
-);
-
-server.registerTool(
-  'app_dev_clear_logs',
-  {
-    title: '清空开发服务日志',
-    inputSchema: { repoPath: z.string() },
-    _meta: APP_ONLY_META,
-  },
-  async ({ repoPath }) => {
-    const dev = devRunner.clearLogs(repoPath);
-    return { content: [{ type: 'text', text: '已清空' }], structuredContent: { dev } };
-  },
-);
-
-server.registerTool(
-  'app_dev_prefs',
-  {
-    title: '更新开发服务偏好设置',
-    inputSchema: {
-      repoPath: z.string(),
-      autoOpenBrowser: z.boolean().optional(),
-      script: z.string().optional(),
-    },
-    _meta: APP_ONLY_META,
-  },
-  async ({ repoPath, autoOpenBrowser, script }) => {
-    const resolved = path.resolve(repoPath);
-    devRunner.savePrefs({
-      autoOpenBrowser,
-      repoScript: script ? { repoRoot: resolved, script } : undefined,
-    });
-    const dev = devRunner.buildSnapshot(resolved);
-    return { content: [{ type: 'text', text: '已保存' }], structuredContent: { dev } };
   },
 );
 

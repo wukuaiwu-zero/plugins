@@ -41,11 +41,19 @@ import {
   inspectWgtArchive,
 } from './wgtHealth';
 import {
+  DevRunnerManager,
+  isRunnableNodeDir,
+  readPackageScripts,
+} from './devRunner';
+import {
   BuildDiagnostic,
   DEFAULT_WGT_FILENAME_TEMPLATE,
   EnvHealthIssue,
   EnvHealthReport,
   PackageManager,
+  PanelTabMode,
+  RunnerPanelState,
+  RunnerProjectSummary,
   UniAppMode,
   UniAppProject,
   UniAppSettings,
@@ -682,6 +690,195 @@ let mpWeixinLastBuiltAt: string | undefined;
 let lastDiagnostics: BuildDiagnostic[] = [];
 const logLines: string[] = [];
 let restoreInFlight: Promise<boolean> | null = null;
+
+const devRunner = new DevRunnerManager(DATA_DIR, {
+  getLanIps: getLanIpv4Addresses,
+  buildLanUrl,
+});
+
+interface RunnerPersistedPaths {
+  activePath?: string;
+  activeUpdatedAt?: number;
+  recentPaths: string[];
+}
+
+function loadRunnerPaths(): RunnerPersistedPaths {
+  const st = loadState(DATA_DIR);
+  const raw = (st.extra?.runnerPaths || {}) as Partial<RunnerPersistedPaths>;
+  return {
+    activePath:
+      typeof raw.activePath === 'string' && fs.existsSync(raw.activePath)
+        ? path.resolve(raw.activePath)
+        : undefined,
+    activeUpdatedAt: typeof raw.activeUpdatedAt === 'number' ? raw.activeUpdatedAt : undefined,
+    recentPaths: Array.isArray(raw.recentPaths)
+      ? raw.recentPaths
+          .filter((p): p is string => typeof p === 'string' && fs.existsSync(p))
+          .map((p) => path.resolve(p))
+      : [],
+  };
+}
+
+function rememberRunnerPath(targetPath: string, opts?: { updatedAt?: number }): RunnerPersistedPaths {
+  const resolved = path.resolve(targetPath);
+  const st = loadState(DATA_DIR);
+  const cur = loadRunnerPaths();
+  const nextTs = typeof opts?.updatedAt === 'number' ? opts.updatedAt : Date.now();
+  const next: RunnerPersistedPaths = {
+    activePath: resolved,
+    activeUpdatedAt: Math.max(cur.activeUpdatedAt || 0, nextTs),
+    recentPaths: [resolved, ...cur.recentPaths.filter((p) => p !== resolved)].slice(0, 16),
+  };
+  st.extra = { ...(st.extra || {}), runnerPaths: next };
+  saveState(DATA_DIR, st);
+  return next;
+}
+
+function findRunnableNodeRootSync(dir?: string): string | undefined {
+  if (!dir || !fs.existsSync(dir)) return undefined;
+  let cur = path.resolve(dir);
+  try {
+    if (!fs.statSync(cur).isDirectory()) cur = path.dirname(cur);
+  } catch {
+    return undefined;
+  }
+  const homeDir = path.resolve(os.homedir());
+  for (let i = 0; i < 8; i += 1) {
+    if (isRunnableNodeDir(cur)) return cur;
+    if (cur === homeDir) break;
+    const parent = path.dirname(cur);
+    if (parent === cur || parent === homeDir) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function getDiscoveredRunnerProjects(
+  preferredPath?: string,
+  opts?: { remember?: boolean },
+): {
+  projects: RunnerProjectSummary[];
+  activeProjectRoot?: string;
+} {
+  const runnerState = loadRunnerPaths();
+  const hostWs = readLatestHostWorkspace(DATA_DIR);
+  const candidates = new Set<string>();
+
+  const resolvedPreferred = findRunnableNodeRootSync(preferredPath);
+  if (resolvedPreferred) candidates.add(resolvedPreferred);
+
+  for (const running of devRunner.getRunningProjects()) {
+    if (fs.existsSync(running.projectRoot)) candidates.add(path.resolve(running.projectRoot));
+  }
+
+  let hostNodeRoot: string | undefined;
+  if (hostWs) {
+    for (const p of hostWs.workspacePaths) {
+      const root = findRunnableNodeRootSync(p);
+      if (root) {
+        if (!hostNodeRoot) hostNodeRoot = root;
+        candidates.add(root);
+      }
+    }
+  }
+
+  let mcpNodeRoot: string | undefined;
+  for (const p of cachedMcpRootPaths) {
+    const root = findRunnableNodeRootSync(p);
+    if (root) {
+      if (!mcpNodeRoot) mcpNodeRoot = root;
+      candidates.add(root);
+    }
+  }
+
+  const savedActive =
+    runnerState.activePath && isRunnableNodeDir(runnerState.activePath) ? runnerState.activePath : undefined;
+  if (savedActive) candidates.add(savedActive);
+  for (const r of runnerState.recentPaths) {
+    if (isRunnableNodeDir(r)) candidates.add(r);
+  }
+  for (const d of discoverCandidateFolders(isRunnableNodeDir)) {
+    candidates.add(d);
+  }
+
+  const projects: RunnerProjectSummary[] = [];
+  for (const dir of candidates) {
+    if (!isRunnableNodeDir(dir)) continue;
+    const pkg = readPackageScripts(dir);
+    const runtime = devRunner.getEntrySummary(dir);
+    projects.push({
+      rootDir: dir,
+      name: pkg.name || path.basename(dir),
+      dirName: path.basename(dir),
+      packageManager: pkg.packageManager,
+      scriptsCount: pkg.scripts.length,
+      defaultScript: pkg.defaultScript,
+      status: runtime.status,
+      activeScript: runtime.script,
+      url: runtime.url,
+    });
+  }
+
+  const recentOrder = new Map<string, number>();
+  runnerState.recentPaths.forEach((p, i) => recentOrder.set(p, i));
+
+  projects.sort((a, b) => {
+    const aRunning = a.status === 'running' || a.status === 'starting' ? 0 : 1;
+    const bRunning = b.status === 'running' || b.status === 'starting' ? 0 : 1;
+    if (aRunning !== bRunning) return aRunning - bRunning;
+    const aRec = recentOrder.has(a.rootDir) ? recentOrder.get(a.rootDir)! : 9999;
+    const bRec = recentOrder.has(b.rootDir) ? recentOrder.get(b.rootDir)! : 9999;
+    if (aRec !== bRec) return aRec - bRec;
+    return a.dirName.localeCompare(b.dirName);
+  });
+
+  let activeProjectRoot: string | undefined;
+  if (resolvedPreferred && candidates.has(resolvedPreferred)) {
+    activeProjectRoot = resolvedPreferred;
+    if (opts?.remember !== false) {
+      rememberRunnerPath(resolvedPreferred);
+    }
+    return { projects, activeProjectRoot };
+  }
+
+  const savedTs = savedActive ? runnerState.activeUpdatedAt || 0 : 0;
+  const hostTs = hostNodeRoot ? hostWs?.updatedAt || 0 : 0;
+  const mcpTs = mcpNodeRoot ? cachedMcpRootsUpdatedAt : 0;
+
+  if (mcpNodeRoot && mcpTs > savedTs && mcpTs >= hostTs) {
+    activeProjectRoot = mcpNodeRoot;
+    if (opts?.remember !== false) {
+      rememberRunnerPath(mcpNodeRoot, { updatedAt: mcpTs });
+    }
+  } else if (hostNodeRoot && (!savedActive || hostTs > savedTs)) {
+    activeProjectRoot = hostNodeRoot;
+    if (opts?.remember !== false) {
+      rememberRunnerPath(hostNodeRoot, { updatedAt: hostTs });
+    }
+  } else if (savedActive) {
+    activeProjectRoot = savedActive;
+  } else {
+    activeProjectRoot = projects[0]?.rootDir;
+    if (activeProjectRoot && opts?.remember !== false) {
+      rememberRunnerPath(activeProjectRoot);
+    }
+  }
+
+  return { projects, activeProjectRoot };
+}
+
+function buildRunnerPanelState(
+  preferredPath?: string,
+  opts?: { remember?: boolean },
+): RunnerPanelState {
+  const { projects, activeProjectRoot } = getDiscoveredRunnerProjects(preferredPath, opts);
+  return {
+    projects,
+    activeProjectRoot: activeProjectRoot || null,
+    dev: activeProjectRoot ? devRunner.buildSnapshot(activeProjectRoot) : null,
+    runningCount: devRunner.getRunningCount(),
+  };
+}
 
 function restoreBackupSerialized(restoreBranch: boolean): Promise<boolean> {
   if (restoreInFlight) return restoreInFlight;
@@ -1767,11 +1964,20 @@ async function refreshMcpRootsIfSupported(): Promise<void> {
   }
 }
 
-async function buildSnapshot(preferredPath?: string, opts?: { remember?: boolean; syncShared?: boolean }) {
-  if (!preferredPath) {
+async function buildSnapshot(
+  preferredPath?: string,
+  opts?: { remember?: boolean; syncShared?: boolean; initialTab?: PanelTabMode; runnerPath?: string },
+) {
+  if (!preferredPath && !opts?.runnerPath) {
     await refreshMcpRootsIfSupported();
   }
   const { projects, activeProject } = getDiscoveredProjects(preferredPath, opts);
+  const runnerPreferred = opts?.runnerPath || preferredPath;
+  const runner = buildRunnerPanelState(runnerPreferred, { remember: opts?.remember });
+  let initialTab: PanelTabMode | undefined = opts?.initialTab;
+  if (!initialTab && preferredPath && !findUniAppRootSync(preferredPath) && findRunnableNodeRootSync(preferredPath)) {
+    initialTab = 'runner';
+  }
   const liveConflicts = activeProject ? await detectGitConflicts(activeProject.rootDir) : [];
   const diagnostics = lastDiagnostics.length > 0 ? lastDiagnostics : liveConflicts;
   const envStatus = activeProject ? await inspectProjectEnv(activeProject.rootDir, DATA_DIR) : null;
@@ -1859,6 +2065,8 @@ async function buildSnapshot(preferredPath?: string, opts?: { remember?: boolean
     },
     settings: cfg,
     logs: logLines.slice(-260).join('\n'),
+    runner,
+    initialTab,
   };
 }
 
@@ -1895,6 +2103,7 @@ function buildRuntimePollSnapshot() {
     diagnostics: lastDiagnostics,
     pendingBackup,
     logs: logLines.slice(-260).join('\n'),
+    runnerRunningCount: devRunner.getRunningCount(),
   };
 }
 
@@ -1910,6 +2119,7 @@ function cleanupOnExit(): void {
   }
   killGroup(wgtProc, false);
   killGroup(mpWeixinProc, false);
+  devRunner.stopAllSync();
   let restoreBranch = true;
   try {
     restoreBranch = getSettings().restoreBranchAfterBuild;
@@ -1919,9 +2129,14 @@ function cleanupOnExit(): void {
   restoreConfigSyncOnExit(DATA_DIR, restoreBranch);
 }
 
+let shuttingDown = false;
 function exitCleanly(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
   cleanupOnExit();
-  process.exit(0);
+  void devRunner.stopAll(1000).finally(() => {
+    process.exit(0);
+  });
 }
 
 process.on('exit', cleanupOnExit);
@@ -1944,7 +2159,7 @@ server.registerResource(
   'Wave UniApp UI',
   APP_URI,
   {
-    description: 'Wave UniApp 交互式控制面板（日常 H5 / 局域网扫码 / 测试正式 WGT / 版本递增 / WGT 体检 / 微信小程序编译）',
+    description: 'Wave UniApp 交互式控制面板（UniApp 构建与 WGT 打包 + 通用项目一键运行 DevRunner）',
     mimeType: 'text/html;profile=mcp-app',
     _meta: { ui: { prefersBorder: false } },
   },
@@ -1970,16 +2185,42 @@ server.registerTool(
   'open_uniapp_panel',
   {
     title: 'Wave UniApp',
-    description: '打开 Wave UniApp 控制面板（日常 H5 测试环境预览、局域网真机扫码、一键打测试/正式 WGT 并自动还原 config/index.js）。',
-    inputSchema: { projectPath: z.string().optional().describe('可选：uni-app 工程根目录绝对路径') },
+    description:
+      '打开 Wave UniApp 控制面板：包含「UniApp 构建」（H5 预览、局域网扫码、测试/正式 WGT 打包、微信小程序编译）与「项目运行」（不限 Git / 不限 uni-app，一键运行任意含 package.json 项目的 npm/pnpm/yarn 脚本）。',
+    inputSchema: {
+      projectPath: z.string().optional().describe('可选：uni-app 或任意含 package.json 的项目根目录绝对路径'),
+      initialTab: z.enum(['uniapp', 'runner']).optional().describe('可选：打开后默认切换到的标签页（uniapp 或 runner）'),
+      startDev: z.boolean().optional().describe('可选：打开面板后在「项目运行」页签立即一键启动开发服务'),
+      devScript: z.string().optional().describe('可选：配合 startDev 指定要运行的 package.json 脚本名（默认自动识别 dev/serve/start）'),
+    },
     _meta: PANE_META,
   },
-  async ({ projectPath }) => {
+  async ({ projectPath, initialTab, startDev, devScript }) => {
     const hasExplicit = Boolean(projectPath && projectPath.trim());
-    const snap = await buildSnapshot(projectPath, { remember: true, syncShared: hasExplicit });
-    const summary = snap.activeProject
-      ? `已打开 Wave UniApp 面板：${snap.activeProject.displayName} (${snap.activeProject.modeLabel}，分支=${snap.envStatus?.gitBranch || '未知'})`
-      : '已打开 Wave UniApp 面板（尚未选定 uni-app 工程）。';
+    const targetTab: PanelTabMode | undefined = startDev ? 'runner' : initialTab;
+    const snap = await buildSnapshot(projectPath, {
+      remember: true,
+      syncShared: hasExplicit,
+      initialTab: targetTab,
+    });
+    let devNotice = '';
+    if (startDev && snap.runner?.activeProjectRoot) {
+      try {
+        const started = await devRunner.start(snap.runner.activeProjectRoot, devScript);
+        snap.runner = buildRunnerPanelState(snap.runner.activeProjectRoot, { remember: false });
+        devNotice = `，已启动 ${started.packageManager} run ${started.activeScript}`;
+      } catch (err) {
+        devNotice = `，启动服务失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    const summary =
+      snap.initialTab === 'runner'
+        ? snap.runner?.dev
+          ? `已打开 Wave UniApp（项目运行）：${snap.runner.dev.projectName}${devNotice}`
+          : '已打开 Wave UniApp（项目运行，暂未检测到含 package.json 的项目）。'
+        : snap.activeProject
+          ? `已打开 Wave UniApp 面板：${snap.activeProject.displayName} (${snap.activeProject.modeLabel}，分支=${snap.envStatus?.gitBranch || '未知'})`
+          : '已打开 Wave UniApp 面板（尚未选定 uni-app 工程）。';
     return { content: [{ type: 'text', text: summary }], structuredContent: snap };
   },
 );
@@ -2485,6 +2726,146 @@ server.registerTool('app_clear_logs', { title: 'Clear logs', inputSchema: {}, _m
   const snap = await buildSnapshot();
   return { content: [{ type: 'text', text: 'cleared' }], structuredContent: snap };
 });
+
+server.registerTool(
+  'app_runner_state',
+  {
+    title: 'Get project runner state',
+    inputSchema: { projectPath: z.string().optional().describe('可选：含 package.json 的项目根目录路径') },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectPath }) => {
+    if (!projectPath) {
+      await refreshMcpRootsIfSupported();
+    }
+    const runner = buildRunnerPanelState(projectPath, { remember: false });
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { runner } };
+  },
+);
+
+server.registerTool(
+  'app_runner_select',
+  {
+    title: 'Select runner project',
+    inputSchema: { projectPath: z.string().min(1).describe('含 package.json 的项目根目录路径') },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectPath }) => {
+    const resolved = path.resolve(projectPath.trim());
+    if (!isRunnableNodeDir(resolved)) {
+      return { isError: true, content: [{ type: 'text', text: `所选目录未找到 package.json：${resolved}` }] };
+    }
+    rememberRunnerPath(resolved);
+    const runner = buildRunnerPanelState(resolved, { remember: false });
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { runner } };
+  },
+);
+
+server.registerTool(
+  'app_runner_pick',
+  {
+    title: 'Pick runner project folder',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const picked = await pickMacFolder('请选择包含 package.json 的项目目录（不限 Git / uni-app）');
+    if (picked) {
+      const resolved = path.resolve(picked);
+      if (!isRunnableNodeDir(resolved)) {
+        return { isError: true, content: [{ type: 'text', text: `所选目录未找到 package.json：${resolved}` }] };
+      }
+      rememberRunnerPath(resolved);
+      const runner = buildRunnerPanelState(resolved, { remember: false });
+      return { content: [{ type: 'text', text: resolved }], structuredContent: { runner } };
+    }
+    const runner = buildRunnerPanelState(undefined, { remember: false });
+    return { content: [{ type: 'text', text: 'cancelled' }], structuredContent: { runner } };
+  },
+);
+
+server.registerTool(
+  'app_runner_start',
+  {
+    title: 'Start project dev script',
+    inputSchema: {
+      projectPath: z.string().min(1).describe('含 package.json 的项目根目录路径'),
+      script: z.string().optional().describe('可选：要执行的 package.json 脚本名称'),
+      autoOpenBrowser: z.boolean().optional().describe('可选：就绪后是否自动在浏览器打开'),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectPath, script, autoOpenBrowser }) => {
+    try {
+      const resolved = path.resolve(projectPath.trim());
+      rememberRunnerPath(resolved);
+      const dev = await devRunner.start(resolved, script, autoOpenBrowser);
+      const runner = buildRunnerPanelState(resolved, { remember: false });
+      const notice = `已启动 ${dev.packageManager} run ${dev.activeScript}`;
+      return { content: [{ type: 'text', text: notice }], structuredContent: { runner, notice } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { isError: true, content: [{ type: 'text', text: msg }] };
+    }
+  },
+);
+
+server.registerTool(
+  'app_runner_stop',
+  {
+    title: 'Stop project dev script',
+    inputSchema: {
+      projectPath: z.string().min(1).describe('要停止的项目根目录路径'),
+      activeProjectPath: z.string().optional().describe('可选：当前面板选中的项目路径，用于保持当前视图聚焦'),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectPath, activeProjectPath }) => {
+    const resolvedTarget = path.resolve(projectPath.trim());
+    const stopped = await devRunner.stop(resolvedTarget);
+    const viewRoot = activeProjectPath?.trim() ? path.resolve(activeProjectPath.trim()) : resolvedTarget;
+    const runner = buildRunnerPanelState(viewRoot, { remember: false });
+    const notice = `已停止 ${stopped.projectName} (${stopped.packageManager} run ${stopped.activeScript})`;
+    return { content: [{ type: 'text', text: notice }], structuredContent: { runner, notice } };
+  },
+);
+
+server.registerTool(
+  'app_runner_clear_logs',
+  {
+    title: 'Clear project runner logs',
+    inputSchema: { projectPath: z.string().min(1) },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectPath }) => {
+    const resolved = path.resolve(projectPath.trim());
+    devRunner.clearLogs(resolved);
+    const runner = buildRunnerPanelState(resolved, { remember: false });
+    return { content: [{ type: 'text', text: 'cleared' }], structuredContent: { runner } };
+  },
+);
+
+server.registerTool(
+  'app_runner_prefs',
+  {
+    title: 'Update project runner preferences',
+    inputSchema: {
+      projectPath: z.string().min(1),
+      autoOpenBrowser: z.boolean().optional(),
+      script: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectPath, autoOpenBrowser, script }) => {
+    const resolved = path.resolve(projectPath.trim());
+    devRunner.savePrefs({
+      autoOpenBrowser,
+      projectScript: script ? { projectRoot: resolved, script } : undefined,
+    });
+    const runner = buildRunnerPanelState(resolved, { remember: false });
+    return { content: [{ type: 'text', text: 'saved' }], structuredContent: { runner } };
+  },
+);
 
 async function main() {
   // Recover any stale backup left by an unexpected process kill

@@ -3,37 +3,26 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawn, ChildProcess } from 'child_process';
 import { loadState, saveState, openExternalUrl } from '../shared/workspace';
-
-export type DevStatus = 'stopped' | 'starting' | 'running' | 'error';
+import {
+  DevRunnerPackageManager,
+  DevRunnerSnapshot,
+  DevStatus,
+  RunningProjectItem,
+} from './types';
 
 export interface PackageScriptsInfo {
   hasPackageJson: boolean;
+  name: string;
+  packageManager: DevRunnerPackageManager;
   scripts: string[];
   scriptMap: Record<string, string>;
   defaultScript: string | null;
 }
 
-export interface DevRunnerSnapshot {
-  repoRoot: string;
-  hasPackageJson: boolean;
-  scripts: string[];
-  defaultScript: string | null;
-  activeScript: string;
-  status: DevStatus;
-  url: string | null;
-  pid: number | null;
-  startedAt: number | null;
-  exitCode: number | null;
-  errorSummary: string | null;
-  autoOpenBrowser: boolean;
-  logs: string;
-  lastOutputLine: string | null;
-  lastUpdatedAt: number | null;
-  runningOtherRepos: Array<{ repoRoot: string; repoName: string; script: string; url: string | null }>;
-}
-
 interface DevRunnerEntry {
-  repoRoot: string;
+  projectRoot: string;
+  projectName: string;
+  packageManager: DevRunnerPackageManager;
   proc?: ChildProcess;
   script: string;
   status: DevStatus;
@@ -83,11 +72,36 @@ function extractDevUrlFromLine(line: string, alreadyHasLocalUrl: boolean): { url
   return null;
 }
 
-const pkgScriptsCache = new Map<string, { exists: boolean; mtimeMs: number; info: PackageScriptsInfo }>();
+function detectPackageManager(projectRoot: string): DevRunnerPackageManager {
+  if (fs.existsSync(path.join(projectRoot, 'pnpm-lock.yaml'))) return 'pnpm';
+  if (fs.existsSync(path.join(projectRoot, 'yarn.lock'))) return 'yarn';
+  if (
+    fs.existsSync(path.join(projectRoot, 'bun.lock')) ||
+    fs.existsSync(path.join(projectRoot, 'bun.lockb'))
+  ) {
+    return 'bun';
+  }
+  return 'npm';
+}
 
-export function readPackageScripts(repoRoot: string): PackageScriptsInfo {
-  const resolved = path.resolve(repoRoot);
+const pkgScriptsCache = new Map<
+  string,
+  { exists: boolean; mtimeMs: number; pm: DevRunnerPackageManager; info: PackageScriptsInfo }
+>();
+
+export function isRunnableNodeDir(dir: string): boolean {
+  try {
+    return fs.statSync(path.join(dir, 'package.json')).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function readPackageScripts(projectRoot: string): PackageScriptsInfo {
+  const resolved = path.resolve(projectRoot);
   const pkgPath = path.join(resolved, 'package.json');
+  const pm = detectPackageManager(resolved);
+  const folderName = path.basename(resolved);
   const cacheKey = `${resolved}\0${pkgPath}`;
   let stat: fs.Stats | null = null;
   try {
@@ -99,17 +113,28 @@ export function readPackageScripts(repoRoot: string): PackageScriptsInfo {
   const cached = pkgScriptsCache.get(cacheKey);
   if (!stat || !stat.isFile()) {
     if (cached && !cached.exists) return cached.info;
-    const emptyInfo: PackageScriptsInfo = { hasPackageJson: false, scripts: [], scriptMap: {}, defaultScript: null };
-    pkgScriptsCache.set(cacheKey, { exists: false, mtimeMs: 0, info: emptyInfo });
+    const emptyInfo: PackageScriptsInfo = {
+      hasPackageJson: false,
+      name: folderName,
+      packageManager: 'npm',
+      scripts: [],
+      scriptMap: {},
+      defaultScript: null,
+    };
+    pkgScriptsCache.set(cacheKey, { exists: false, mtimeMs: 0, pm: 'npm', info: emptyInfo });
     return emptyInfo;
   }
 
-  if (cached && cached.exists && cached.mtimeMs === stat.mtimeMs) {
+  if (cached && cached.exists && cached.mtimeMs === stat.mtimeMs && cached.pm === pm) {
     return cached.info;
   }
 
   try {
-    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, unknown> };
+    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+      name?: unknown;
+      scripts?: Record<string, unknown>;
+    };
+    const pkgName = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : folderName;
     const scriptMap: Record<string, string> = {};
     if (raw.scripts && typeof raw.scripts === 'object') {
       for (const [k, v] of Object.entries(raw.scripts)) {
@@ -126,15 +151,24 @@ export function readPackageScripts(repoRoot: string): PackageScriptsInfo {
     const ordered = [...preferred.filter((k) => k in scriptMap), ...devPrefixed, ...rest];
     const info: PackageScriptsInfo = {
       hasPackageJson: true,
+      name: pkgName,
+      packageManager: pm,
       scripts: ordered,
       scriptMap,
       defaultScript,
     };
-    pkgScriptsCache.set(cacheKey, { exists: true, mtimeMs: stat.mtimeMs, info });
+    pkgScriptsCache.set(cacheKey, { exists: true, mtimeMs: stat.mtimeMs, pm, info });
     return info;
   } catch {
-    const fallback: PackageScriptsInfo = { hasPackageJson: true, scripts: [], scriptMap: {}, defaultScript: null };
-    pkgScriptsCache.set(cacheKey, { exists: true, mtimeMs: stat.mtimeMs, info: fallback });
+    const fallback: PackageScriptsInfo = {
+      hasPackageJson: true,
+      name: folderName,
+      packageManager: pm,
+      scripts: [],
+      scriptMap: {},
+      defaultScript: null,
+    };
+    pkgScriptsCache.set(cacheKey, { exists: true, mtimeMs: stat.mtimeMs, pm, info: fallback });
     return fallback;
   }
 }
@@ -148,7 +182,10 @@ function isExecutableFile(p: string): boolean {
   }
 }
 
-function resolveNpmRuntime(repoRoot: string): { npmBin: string; env: NodeJS.ProcessEnv } {
+function resolvePackageManagerRuntime(
+  projectRoot: string,
+  preferredPm: DevRunnerPackageManager,
+): { binPath: string; pm: DevRunnerPackageManager; env: NodeJS.ProcessEnv; fellBackToNpm: boolean } {
   const dirs: string[] = [];
   const addDir = (d?: string) => {
     if (!d) return;
@@ -168,6 +205,10 @@ function resolveNpmRuntime(repoRoot: string): { npmBin: string; env: NodeJS.Proc
   }
   const home = os.homedir();
   addDir(path.join(home, '.local', 'bin'));
+  addDir(path.join(home, '.bun', 'bin'));
+  addDir(path.join(home, '.volta', 'bin'));
+  addDir(path.join(home, 'Library', 'pnpm'));
+  addDir(path.join(home, '.pnpm-global', 'bin'));
   const nvmDir = path.join(home, '.nvm', 'versions', 'node');
   if (fs.existsSync(nvmDir)) {
     try {
@@ -187,21 +228,34 @@ function resolveNpmRuntime(repoRoot: string): { npmBin: string; env: NodeJS.Proc
   addDir('/usr/bin');
   addDir('/bin');
 
-  const npmName = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  let npmBin = npmName;
-  for (const d of dirs) {
-    const candidate = path.join(d, npmName);
-    if (isExecutableFile(candidate)) {
-      npmBin = candidate;
-      break;
+  const findBin = (name: DevRunnerPackageManager): string | null => {
+    const fileName = process.platform === 'win32' ? `${name}.cmd` : name;
+    for (const d of dirs) {
+      const candidate = path.join(d, fileName);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  let resolvedPm: DevRunnerPackageManager = preferredPm;
+  let binPath = findBin(preferredPm);
+  let fellBackToNpm = false;
+
+  if (!binPath && preferredPm !== 'npm') {
+    const npmCandidate = findBin('npm');
+    if (npmCandidate) {
+      binPath = npmCandidate;
+      resolvedPm = 'npm';
+      fellBackToNpm = true;
     }
   }
 
-  const npmDir = npmBin !== npmName ? path.dirname(npmBin) : undefined;
+  const finalBin = binPath || (process.platform === 'win32' ? `${resolvedPm}.cmd` : resolvedPm);
+  const binDir = binPath ? path.dirname(binPath) : undefined;
   const finalDirs = [
-    ...(npmDir ? [npmDir] : []),
-    ...dirs.filter((d) => d !== npmDir),
-    path.join(repoRoot, 'node_modules', '.bin'),
+    ...(binDir ? [binDir] : []),
+    ...dirs.filter((d) => d !== binDir),
+    path.join(projectRoot, 'node_modules', '.bin'),
   ];
 
   const env: NodeJS.ProcessEnv = {
@@ -211,7 +265,7 @@ function resolveNpmRuntime(repoRoot: string): { npmBin: string; env: NodeJS.Proc
     NO_COLOR: '1',
   };
 
-  return { npmBin, env };
+  return { binPath: finalBin, pm: resolvedPm, env, fellBackToNpm };
 }
 
 const MAX_LOG_LINE_LEN = 2000;
@@ -224,7 +278,7 @@ function pushDevLogLine(entry: DevRunnerEntry, rawLine: string): void {
   }
   if (line.length === 0 && entry.logs[entry.logs.length - 1] === '') return;
   entry.logs.push(line);
-  while (entry.logs.length > 320) {
+  while (entry.logs.length > 360) {
     entry.logs.shift();
   }
 }
@@ -278,28 +332,36 @@ function isProcAlive(proc: ChildProcess | undefined): boolean {
   return Boolean(proc && proc.exitCode === null && proc.signalCode === null && !proc.killed);
 }
 
+export interface DevRunnerHelpers {
+  getLanIps: () => string[];
+  buildLanUrl: (localUrl: string | undefined, lanIp: string | undefined) => string | null;
+}
+
 export class DevRunnerManager {
   private readonly runners = new Map<string, DevRunnerEntry>();
-  private readonly repoLocks = new Map<string, Promise<unknown>>();
+  private readonly projectLocks = new Map<string, Promise<unknown>>();
   private cachedPrefs: { autoOpenBrowser: boolean; lastScripts: Record<string, string> } | null = null;
 
-  constructor(private readonly dataDir: string) {}
+  constructor(
+    private readonly dataDir: string,
+    private readonly helpers: DevRunnerHelpers,
+  ) {}
 
-  private async withRepoLock<T>(resolvedRepo: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.repoLocks.get(resolvedRepo) || Promise.resolve();
+  private async withProjectLock<T>(resolvedRoot: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.projectLocks.get(resolvedRoot) || Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((r) => {
       release = r;
     });
     const chain = prev.then(() => next);
-    this.repoLocks.set(resolvedRepo, chain);
+    this.projectLocks.set(resolvedRoot, chain);
     await prev;
     try {
       return await fn();
     } finally {
       release();
-      if (this.repoLocks.get(resolvedRepo) === chain) {
-        this.repoLocks.delete(resolvedRepo);
+      if (this.projectLocks.get(resolvedRoot) === chain) {
+        this.projectLocks.delete(resolvedRoot);
       }
     }
   }
@@ -315,13 +377,13 @@ export class DevRunnerManager {
     return this.cachedPrefs;
   }
 
-  savePrefs(patch: { autoOpenBrowser?: boolean; repoScript?: { repoRoot: string; script: string } }): void {
+  savePrefs(patch: { autoOpenBrowser?: boolean; projectScript?: { projectRoot: string; script: string } }): void {
     const st = loadState(this.dataDir);
     const cur = this.getPrefs();
     const next = {
       autoOpenBrowser: patch.autoOpenBrowser !== undefined ? patch.autoOpenBrowser : cur.autoOpenBrowser,
-      lastScripts: patch.repoScript
-        ? { ...cur.lastScripts, [patch.repoScript.repoRoot]: patch.repoScript.script }
+      lastScripts: patch.projectScript
+        ? { ...cur.lastScripts, [patch.projectScript.projectRoot]: patch.projectScript.script }
         : { ...cur.lastScripts },
     };
     this.cachedPrefs = next;
@@ -329,8 +391,41 @@ export class DevRunnerManager {
     saveState(this.dataDir, st);
   }
 
-  buildSnapshot(repoRoot: string): DevRunnerSnapshot {
-    const resolved = path.resolve(repoRoot);
+  getEntrySummary(projectRoot: string): { status: DevStatus; script: string | null; url: string | null } {
+    const entry = this.runners.get(path.resolve(projectRoot));
+    if (!entry) return { status: 'stopped', script: null, url: null };
+    return { status: entry.status, script: entry.script, url: entry.url || null };
+  }
+
+  getRunningProjects(): RunningProjectItem[] {
+    const list: RunningProjectItem[] = [];
+    for (const [root, entry] of this.runners.entries()) {
+      if (entry.status === 'running' || entry.status === 'starting') {
+        list.push({
+          projectRoot: root,
+          projectName: entry.projectName || path.basename(root),
+          packageManager: entry.packageManager,
+          script: entry.script,
+          status: entry.status,
+          url: entry.url || null,
+          pid: entry.pid ?? null,
+          startedAt: entry.startedAt ?? null,
+        });
+      }
+    }
+    return list;
+  }
+
+  getRunningCount(): number {
+    let count = 0;
+    for (const entry of this.runners.values()) {
+      if (entry.status === 'running' || entry.status === 'starting') count += 1;
+    }
+    return count;
+  }
+
+  buildSnapshot(projectRoot: string): DevRunnerSnapshot {
+    const resolved = path.resolve(projectRoot);
     const pkg = readPackageScripts(resolved);
     const prefs = this.getPrefs();
     const entry = this.runners.get(resolved);
@@ -342,35 +437,31 @@ export class DevRunnerManager {
       pkg.scripts[0] ||
       'dev';
 
-    const runningOtherRepos: DevRunnerSnapshot['runningOtherRepos'] = [];
-    for (const [otherRoot, otherEntry] of this.runners.entries()) {
-      if (otherRoot !== resolved && (otherEntry.status === 'running' || otherEntry.status === 'starting')) {
-        runningOtherRepos.push({
-          repoRoot: otherRoot,
-          repoName: path.basename(otherRoot),
-          script: otherEntry.script,
-          url: otherEntry.url || null,
-        });
-      }
-    }
+    const lanIps = entry?.url ? this.helpers.getLanIps() : [];
+    const lanUrl = entry?.url ? this.helpers.buildLanUrl(entry.url, lanIps[0]) : null;
 
     return {
-      repoRoot: resolved,
+      projectRoot: resolved,
+      projectName: pkg.name || path.basename(resolved),
+      packageManager: entry?.packageManager || pkg.packageManager,
       hasPackageJson: pkg.hasPackageJson,
       scripts: pkg.scripts,
+      scriptMap: pkg.scriptMap,
       defaultScript: pkg.defaultScript,
       activeScript: preferredScript,
       status: entry?.status || 'stopped',
       url: entry?.url || null,
+      lanUrl,
+      lanIps,
       pid: entry?.pid ?? null,
       startedAt: entry?.startedAt ?? null,
       exitCode: entry?.exitCode ?? null,
       errorSummary: entry?.errorSummary || null,
       autoOpenBrowser: prefs.autoOpenBrowser,
-      logs: entry ? entry.logs.slice(-240).join('\n') : '',
+      logs: entry ? entry.logs.slice(-260).join('\n') : '',
       lastOutputLine: entry?.lastOutputLine || null,
       lastUpdatedAt: entry?.lastUpdatedAt ?? null,
-      runningOtherRepos,
+      runningProjects: this.getRunningProjects(),
     };
   }
 
@@ -383,7 +474,7 @@ export class DevRunnerManager {
       entry.cleanupStreams?.();
       entry.cleanupStreams = undefined;
       if (!quiet) {
-        pushDevLog(entry, `[Wave GitLess] 正在停止 npm run ${entry.script} (PID ${proc.pid ?? '?'})…`);
+        pushDevLog(entry, `[项目运行] 正在停止 ${entry.packageManager} run ${entry.script} (PID ${proc.pid ?? '?'})…`);
       }
       killProcessGroup(proc, 'SIGTERM');
 
@@ -404,7 +495,7 @@ export class DevRunnerManager {
         });
       }
       if (!quiet) {
-        pushDevLog(entry, `[Wave GitLess] 已停止 npm run ${entry.script}。`);
+        pushDevLog(entry, `[项目运行] 已停止 ${entry.packageManager} run ${entry.script}。`);
       }
       entry.status = 'stopped';
       entry.url = undefined;
@@ -422,9 +513,9 @@ export class DevRunnerManager {
     return this.buildSnapshot(resolved);
   }
 
-  async stop(repoRoot: string, quiet = false): Promise<DevRunnerSnapshot> {
-    const resolved = path.resolve(repoRoot);
-    return this.withRepoLock(resolved, () => this.stopInternal(resolved, quiet));
+  async stop(projectRoot: string, quiet = false): Promise<DevRunnerSnapshot> {
+    const resolved = path.resolve(projectRoot);
+    return this.withProjectLock(resolved, () => this.stopInternal(resolved, quiet));
   }
 
   stopAllSync(): void {
@@ -488,8 +579,8 @@ export class DevRunnerManager {
     );
   }
 
-  clearLogs(repoRoot: string): DevRunnerSnapshot {
-    const resolved = path.resolve(repoRoot);
+  clearLogs(projectRoot: string): DevRunnerSnapshot {
+    const resolved = path.resolve(projectRoot);
     const entry = this.runners.get(resolved);
     if (entry) {
       entry.logs.length = 0;
@@ -502,18 +593,18 @@ export class DevRunnerManager {
   }
 
   async start(
-    repoRoot: string,
+    projectRoot: string,
     requestedScript?: string,
     autoOpenOverride?: boolean,
   ): Promise<DevRunnerSnapshot> {
-    const resolved = path.resolve(repoRoot);
-    return this.withRepoLock(resolved, async () => {
+    const resolved = path.resolve(projectRoot);
+    return this.withProjectLock(resolved, async () => {
       if (!fs.existsSync(resolved)) {
-        throw new Error(`仓库目录不存在：${resolved}`);
+        throw new Error(`项目目录不存在：${resolved}`);
       }
       const pkg = readPackageScripts(resolved);
       if (!pkg.hasPackageJson) {
-        throw new Error('当前仓库根目录未找到 package.json，无法运行 npm run dev');
+        throw new Error('当前目录未找到 package.json，无法运行脚本');
       }
       const prefs = this.getPrefs();
       if (autoOpenOverride !== undefined) {
@@ -525,18 +616,18 @@ export class DevRunnerManager {
         if (!pkg.scripts.includes(script)) {
           throw new Error(`package.json 中不存在脚本 "${script}"`);
         }
-        this.savePrefs({ repoScript: { repoRoot: resolved, script } });
+        this.savePrefs({ projectScript: { projectRoot: resolved, script } });
       } else {
         const saved = prefs.lastScripts[resolved];
         script = (saved && pkg.scripts.includes(saved) ? saved : '') || pkg.defaultScript || '';
         if (!script) {
-          throw new Error('package.json 中未检测到 dev / serve / start 脚本，请在下方下拉框选择要运行的脚本');
+          throw new Error('package.json 中未检测到 dev / serve / start 脚本，请在下拉框选择要运行的脚本');
         }
       }
 
       await this.stopInternal(resolved, true);
 
-      if (this.runners.size >= 8) {
+      if (this.runners.size >= 10) {
         for (const [k, v] of this.runners.entries()) {
           if (k !== resolved && v.status === 'stopped') {
             this.runners.delete(k);
@@ -544,8 +635,12 @@ export class DevRunnerManager {
         }
       }
 
+      const { binPath, pm, env, fellBackToNpm } = resolvePackageManagerRuntime(resolved, pkg.packageManager);
+
       const entry: DevRunnerEntry = {
-        repoRoot: resolved,
+        projectRoot: resolved,
+        projectName: pkg.name || path.basename(resolved),
+        packageManager: pm,
         script,
         status: 'starting',
         hasLocalUrl: false,
@@ -557,16 +652,18 @@ export class DevRunnerManager {
       };
       this.runners.set(resolved, entry);
 
-      const { npmBin, env } = resolveNpmRuntime(resolved);
-      pushDevLog(entry, `[Wave GitLess] 启动开发服务：npm run ${script}`);
-      pushDevLog(entry, `[Wave GitLess] 仓库目录：${resolved}`);
-      pushDevLog(entry, `[Wave GitLess] 对应命令：${pkg.scriptMap[script]}`);
+      pushDevLog(entry, `[项目运行] 启动服务：${pm} run ${script}`);
+      pushDevLog(entry, `[项目运行] 项目目录：${resolved}`);
+      pushDevLog(entry, `[项目运行] 对应命令：${pkg.scriptMap[script]}`);
+      if (fellBackToNpm) {
+        pushDevLog(entry, `[项目运行] 提示：本机未找到 ${pkg.packageManager}，已自动回退使用 npm 执行。`);
+      }
       if (!fs.existsSync(path.join(resolved, 'node_modules'))) {
-        pushDevLog(entry, '[Wave GitLess] 提示：当前目录未检测到 node_modules，如启动报错请先安装依赖。');
+        pushDevLog(entry, '[项目运行] 提示：当前目录未检测到 node_modules，如启动报错请先安装依赖。');
       }
       pushDevLog(entry, '--------------------------------------------------');
 
-      const child = spawn(npmBin, ['run', script], {
+      const child = spawn(binPath, ['run', script], {
         cwd: resolved,
         env,
         detached: true,
@@ -578,7 +675,7 @@ export class DevRunnerManager {
       const inspectLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        if (!trimmed.startsWith('[Wave GitLess]')) {
+        if (!trimmed.startsWith('[项目运行]')) {
           entry.lastOutputLine = trimmed.slice(0, 180);
           entry.lastUpdatedAt = Date.now();
         }
@@ -678,11 +775,11 @@ export class DevRunnerManager {
         if (entry.proc !== child) return;
         entry.cleanupStreams?.();
         entry.cleanupStreams = undefined;
-        pushDevLog(entry, `[Wave GitLess] 启动失败：${err.message}`);
+        pushDevLog(entry, `[项目运行] 启动失败：${err.message}`);
         entry.proc = undefined;
         entry.pid = undefined;
         entry.status = 'error';
-        entry.errorSummary = `无法启动 npm：${err.message}`;
+        entry.errorSummary = `无法启动 ${pm}：${err.message}`;
         entry.url = undefined;
         entry.hasLocalUrl = false;
       });
@@ -696,16 +793,17 @@ export class DevRunnerManager {
         entry.exitCode = code;
         if (entry.manualStop) return;
         if (code === 0) {
-          pushDevLog(entry, '[Wave GitLess] 进程已正常退出 (code=0)');
+          pushDevLog(entry, '[项目运行] 进程已正常退出 (code=0)');
           entry.status = 'stopped';
           entry.url = undefined;
           entry.hasLocalUrl = false;
         } else {
-          pushDevLog(entry, `[Wave GitLess] 进程异常退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+          pushDevLog(entry, `[项目运行] 进程异常退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
           entry.status = 'error';
           entry.url = undefined;
           entry.hasLocalUrl = false;
-          entry.errorSummary = extractDevErrorSummary(entry.logs) || `npm run ${script} 异常退出 (code=${code ?? 'null'})`;
+          entry.errorSummary =
+            extractDevErrorSummary(entry.logs) || `${pm} run ${script} 异常退出 (code=${code ?? 'null'})`;
         }
       });
 

@@ -2,7 +2,7 @@
   "name": "wave-gitless",
   "displayName": "Wave GitLess",
   "version": "1.0.0",
-  "description": "全中文轻量 AI-Native 代码仓库可视化面板：支持 130+ 分支搜索分组、图谱分页与深度查锅、节点 Cherry-pick/Revert/Reset、并排 Diff 与 Hunk 级暂存撤销、按需懒加载目录树与逐行追溯、双分支发版对比、合并冲突拆弹器、提交前质检门禁、Reflog 后悔药、一键 npm run dev，完整适配浅色与深色主题。",
+  "description": "全中文轻量 AI-Native 代码仓库可视化面板：支持 130+ 分支搜索分组、图谱分页与深度查锅、节点 Cherry-pick/Revert/Reset、并排 Diff 与 Hunk 级暂存撤销、按需懒加载目录树与逐行追溯、双分支发版对比、合并冲突拆弹器、提交前质检门禁与 Reflog 后悔药，完整适配浅色与深色主题。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Wave GitLess 面板查看当前仓库的分支图谱与工作区变更",

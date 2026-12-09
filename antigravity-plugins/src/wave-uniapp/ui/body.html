@@ -32,6 +32,29 @@
     </div>
   </header>
 
+  <!-- Dual-Mode Segmented Tab Switcher -->
+  <nav class="mode-tabs" role="tablist" aria-label="功能模式">
+    <button id="tabUniapp" type="button" role="tab" aria-selected="true" data-tab="uniapp" class="mode-tab active">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+        <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+        <line x1="12" y1="22.08" x2="12" y2="12"/>
+      </svg>
+      <span>UniApp 构建</span>
+      <span id="uniappTabDot" class="tab-live-dot hidden" aria-hidden="true"></span>
+    </button>
+    <button id="tabRunner" type="button" role="tab" aria-selected="false" data-tab="runner" class="mode-tab">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="6 4 20 12 6 20 6 4"/>
+      </svg>
+      <span>项目运行</span>
+      <span id="runnerTabBadge" class="tab-badge hidden" title="正在运行的项目数量">0</span>
+    </button>
+  </nav>
+
+  <!-- Tab 1: UniApp Build View -->
+  <div id="uniappView" class="tab-panel">
+
   <!-- Unified Project Selector & Live Telemetry Card -->
   <section class="card context-card">
     <div class="project-bar">
@@ -99,96 +122,6 @@
     </div>
     <div id="diagList" class="diag-list"></div>
   </section>
-
-  <!-- Settings Modal Dialog (native top-layer, never pushes action cards off-screen) -->
-  <dialog id="settingsPanel" class="settings-dialog" closedby="any" aria-labelledby="settingsTitle">
-    <div class="settings-dialog-shell">
-      <div class="settings-dialog-head">
-        <div class="card-head-left">
-          <h1 id="settingsTitle" class="card-title">环境分支与打包设置</h1>
-          <span class="card-subtitle">持久化保存于插件配置</span>
-        </div>
-        <button id="btnCloseSettings" type="button" class="btn ghost xs icon-only" title="关闭设置" aria-label="关闭设置">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-
-      <div class="settings-dialog-body">
-        <div class="settings-group">
-          <div class="settings-group-label">分支与接口环境</div>
-          <div class="form-grid">
-            <label>
-              <span>测试打包分支</span>
-              <input id="cfgTestBranch" type="text" placeholder="master" />
-            </label>
-            <label>
-              <span>正式打包分支</span>
-              <input id="cfgProdBranch" type="text" placeholder="base" />
-            </label>
-            <label class="full">
-              <span>测试环境 baseUrl（日常开发 &amp; 测试包）</span>
-              <input id="cfgTestUrl" type="text" placeholder="http://your-test-api:30200" />
-            </label>
-            <label class="full">
-              <span>正式环境 baseUrl（正式包）</span>
-              <input id="cfgProdUrl" type="text" placeholder="http://your-prod-api:30200" />
-            </label>
-          </div>
-        </div>
-
-        <div class="settings-group">
-          <div class="settings-group-label">构建与产物输出</div>
-          <div class="form-grid">
-            <label>
-              <span>H5 端口（0 = 自动）</span>
-              <input id="cfgH5Port" type="number" min="0" max="65535" />
-            </label>
-            <label>
-              <span>WGT 输出目录</span>
-              <input id="cfgWgtDir" type="text" placeholder="unpackage/release" />
-            </label>
-            <label class="full">
-              <span>WGT 输出文件名 / 模板（支持 ${appid} ${env} ${version} ${date}）</span>
-              <input id="cfgWgtTpl" type="text" placeholder="${appid}.wgt" />
-            </label>
-            <label class="full">
-              <span>HBuilderX 插件目录</span>
-              <input id="cfgHbxPath" type="text" />
-            </label>
-          </div>
-        </div>
-
-        <div class="settings-group">
-          <div class="settings-group-label">自动化行为</div>
-          <div class="toggle-list">
-            <label class="toggle-row">
-              <span class="toggle-text">H5 就绪后自动打开默认浏览器</span>
-              <input id="cfgAutoBrowser" type="checkbox" class="toggle-input" />
-              <span class="toggle-track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
-              <span class="toggle-text">WGT 打包完成后在 Finder 定位产物</span>
-              <input id="cfgAutoFinder" type="checkbox" class="toggle-input" />
-              <span class="toggle-track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
-              <span class="toggle-text">打包结束还原 config/index.js 后自动切回原分支</span>
-              <input id="cfgRestoreBranch" type="checkbox" class="toggle-input" />
-              <span class="toggle-track" aria-hidden="true"></span>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <div class="row-end settings-footer">
-        <button id="btnCancelSettings" type="button" class="btn ghost sm">取消</button>
-        <button id="btnSaveSettings" type="button" class="btn primary sm">保存设置</button>
-      </div>
-    </div>
-  </dialog>
 
   <!-- Primary 2-Column Workflow Cards -->
   <section class="actions-grid">
@@ -552,6 +485,324 @@
     </div>
     <pre id="logBox" class="log-box empty">等待操作… 日常开发点击「启动 H5 预览」，发版直接点击测试或正式 WGT 按钮（打包结束自动还原 config/index.js）。</pre>
   </section>
+
+  </div><!-- /#uniappView -->
+
+  <!-- Tab 2: General Project Runner View (No Git / No UniApp Required) -->
+  <div id="runnerView" class="tab-panel hidden">
+    <!-- Runner Project Selector Card -->
+    <section class="card context-card">
+      <div class="project-bar">
+        <div class="select-wrap">
+          <svg class="select-lead-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+          </svg>
+          <select id="runnerProjectSelect" class="select" aria-label="选择要运行的项目"></select>
+          <svg class="select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </div>
+        <button id="btnRunnerPickFolder" class="btn secondary sm icon-btn" title="选择任意包含 package.json 的项目目录（无需 Git）">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            <line x1="12" y1="11" x2="12" y2="17"/>
+            <line x1="9" y1="14" x2="15" y2="14"/>
+          </svg>
+          <span>选择目录</span>
+        </button>
+      </div>
+
+      <div id="runnerProjectMeta" class="context-telemetry hidden">
+        <div class="meta-strip">
+          <span id="runnerPmBadge" class="meta-chip mono">npm</span>
+          <span id="runnerScriptsBadge" class="meta-chip mono">0 个脚本</span>
+          <span id="runnerPathText" class="meta-path mono truncate"></span>
+          <button id="btnRunnerRevealDir" type="button" class="btn ghost xs">Finder</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Multi-Project Active Services Strip -->
+    <section id="runnerActiveSection" class="card runner-active-card hidden">
+      <div class="card-head">
+        <div class="card-head-left">
+          <span class="card-title">运行中的服务</span>
+          <span id="runnerActiveCount" class="count-pill">0</span>
+        </div>
+      </div>
+      <div id="runnerActiveList" class="runner-active-list"></div>
+    </section>
+
+    <!-- Primary Dev Runner Control Card -->
+    <section class="card action-card runner-card">
+      <div class="card-head">
+        <div class="card-head-left">
+          <span class="card-icon emerald" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"/>
+              <line x1="12" y1="19" x2="20" y2="19"/>
+            </svg>
+          </span>
+          <div class="card-title-stack">
+            <span class="card-title">一键运行项目</span>
+            <span id="runnerSubtitle" class="card-subtitle">不限 Git / 不限框架 · 任意 package.json</span>
+          </div>
+        </div>
+        <span id="runnerStatusPill" class="pill stopped"><span class="status-dot"></span><span class="pill-label">已停止</span></span>
+      </div>
+
+      <!-- Script Picker & Auto-Open Bar -->
+      <div class="card-meta-bar runner-controls-bar">
+        <div class="runner-script-picker">
+          <span id="runnerPmPrefix" class="runner-pm-prefix mono">npm run</span>
+          <select id="runnerScriptSelect" class="select xs mono runner-script-select" aria-label="选择运行脚本"></select>
+        </div>
+        <label class="runner-auto-open" title="检测到本地预览地址后自动打开系统默认浏览器">
+          <input id="chkRunnerAutoOpen" type="checkbox" />
+          <span>自动开浏览器</span>
+        </label>
+      </div>
+
+      <div id="runnerScriptCmdLine" class="hint-strip mono truncate">选择一个含 package.json 的项目目录即可一键运行</div>
+
+      <!-- Detected Local URL Line -->
+      <div id="runnerUrlLine" class="url-line hidden">
+        <span class="url-dot" aria-hidden="true"></span>
+        <span id="runnerUrlText" class="mono truncate url-value"></span>
+        <button id="btnRunnerCopyUrl" class="btn ghost xs icon-only" title="复制本地地址" aria-label="复制本地地址">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Live Runtime Summary Strip -->
+      <div id="runnerSummaryBar" class="runner-summary-bar stopped">
+        <span id="runnerSummarySpinner" class="runner-spinner hidden" aria-hidden="true"></span>
+        <span id="runnerSummaryIcon" class="runner-sum-icon" aria-hidden="true">○</span>
+        <span id="runnerSummaryText" class="runner-sum-text truncate">请选择包含 package.json 的项目目录</span>
+        <span id="runnerSummaryMeta" class="runner-sum-meta mono"></span>
+      </div>
+
+      <div id="runnerErrLine" class="err-line hidden"></div>
+
+      <!-- Bottom-anchored Action Deck -->
+      <div class="action-deck">
+        <button id="btnRunnerStart" class="btn mode-tile mode-h5">
+          <div class="mode-tile-top">
+            <div class="mode-tile-head">
+              <span class="mode-tile-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="7 4 20 12 7 20 7 4"/>
+                </svg>
+              </span>
+              <span id="btnRunnerStartLabel" class="mode-btn-title">启动开发服务</span>
+            </div>
+            <svg class="mode-tile-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="5" y1="12" x2="19" y2="12"/>
+              <polyline points="12 5 19 12 12 19"/>
+            </svg>
+          </div>
+          <span id="btnRunnerStartSub" class="mode-btn-sub mono truncate">无需 Git · 自动识别 npm / pnpm / yarn</span>
+        </button>
+
+        <div id="runnerStartingRow" class="h5-starting-tile hidden">
+          <div class="h5-starting-meta">
+            <span class="h5-starting-title">
+              <span class="status-dot starting-pulse" aria-hidden="true"></span>
+              <span id="runnerStartingTitle">正在启动开发服务…</span>
+            </span>
+            <span id="runnerStartingSub" class="h5-starting-sub truncate">等待开发服务器编译与监听端口</span>
+          </div>
+          <button id="btnRunnerStopStarting" class="btn danger sm icon-btn">
+            <svg class="ico" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="6" y="6" width="12" height="12" rx="2"/>
+            </svg>
+            <span>停止</span>
+          </button>
+        </div>
+
+        <div id="runnerRunningGrid" class="h5-running-grid hidden">
+          <div id="runnerRunningUrlRow" class="h5-running-row hidden">
+            <button id="btnRunnerOpenBrowser" class="btn primary sm icon-btn h5-btn-grow">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                <polyline points="15 3 21 3 21 9"/>
+                <line x1="10" y1="14" x2="21" y2="3"/>
+              </svg>
+              <span>打开浏览器</span>
+            </button>
+            <button id="btnRunnerToggleQr" class="btn secondary sm icon-btn hidden">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="7" rx="1"/>
+                <rect x="14" y="3" width="7" height="7" rx="1"/>
+                <rect x="3" y="14" width="7" height="7" rx="1"/>
+                <path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h1M20 14h1"/>
+              </svg>
+              <span id="btnRunnerToggleQrLabel">手机扫码</span>
+            </button>
+          </div>
+          <div class="h5-running-row">
+            <button id="btnRunnerRestart" class="btn secondary sm icon-btn h5-btn-grow">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+                <path d="M21 3v5h-5"/>
+              </svg>
+              <span>重启服务</span>
+            </button>
+            <button id="btnRunnerStop" class="btn danger sm icon-btn h5-btn-grow">
+              <svg class="ico" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+              <span>停止服务</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Offline LAN QR Preview Drawer -->
+      <div id="runnerQrDrawer" class="qr-drawer hidden">
+        <div class="qr-layout">
+          <div id="runnerQrBox" class="qr-box"></div>
+          <div class="qr-meta">
+            <div class="qr-title">局域网真机扫码预览</div>
+            <div class="qr-caption">纯本地离线生成 · 手机与本机需在同一 Wi-Fi</div>
+            <div id="runnerQrUrlText" class="qr-url mono"></div>
+            <div id="runnerLanIpRow" class="qr-ip-row hidden">
+              <span class="subtext">网卡</span>
+              <select id="runnerLanIpSelect" class="select xs" aria-label="选择局域网 IP"></select>
+            </div>
+            <div class="btn-row compact">
+              <button id="btnRunnerCopyLanUrl" class="btn secondary xs icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                <span>复制局域网地址</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Runner Output Console -->
+    <section class="card log-card">
+      <div class="log-head">
+        <div class="log-head-left">
+          <svg class="ico log-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5"/>
+            <line x1="12" y1="19" x2="20" y2="19"/>
+          </svg>
+          <span class="card-title">运行终端日志</span>
+          <span id="runnerLogLiveDot" class="log-live-dot hidden" title="实时输出中"></span>
+        </div>
+        <div class="btn-row compact">
+          <button id="btnRunnerAiFix" class="btn ai xs hidden">✦ 发给 AI 排错</button>
+          <button id="btnRunnerCopyLogs" class="btn ghost xs icon-btn" title="复制终端日志">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span>复制</span>
+          </button>
+          <button id="btnRunnerClearLogs" class="btn ghost xs">清空</button>
+        </div>
+      </div>
+      <pre id="runnerLogBox" class="log-box empty">等待操作… 在上方选择任意含 package.json 的项目，点击「启动」即可一键运行并实时查看终端输出（无需 Git 仓库）。</pre>
+    </section>
+  </div><!-- /#runnerView -->
+
+  <!-- Settings Modal Dialog (native top-layer, accessible from any tab) -->
+  <dialog id="settingsPanel" class="settings-dialog" closedby="any" aria-labelledby="settingsTitle">
+    <div class="settings-dialog-shell">
+      <div class="settings-dialog-head">
+        <div class="card-head-left">
+          <h1 id="settingsTitle" class="card-title">环境分支与打包设置</h1>
+          <span class="card-subtitle">持久化保存于插件配置</span>
+        </div>
+        <button id="btnCloseSettings" type="button" class="btn ghost xs icon-only" title="关闭设置" aria-label="关闭设置">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="settings-dialog-body">
+        <div class="settings-group">
+          <div class="settings-group-label">分支与接口环境</div>
+          <div class="form-grid">
+            <label>
+              <span>测试打包分支</span>
+              <input id="cfgTestBranch" type="text" placeholder="master" />
+            </label>
+            <label>
+              <span>正式打包分支</span>
+              <input id="cfgProdBranch" type="text" placeholder="base" />
+            </label>
+            <label class="full">
+              <span>测试环境 baseUrl（日常开发 &amp; 测试包）</span>
+              <input id="cfgTestUrl" type="text" placeholder="http://your-test-api:30200" />
+            </label>
+            <label class="full">
+              <span>正式环境 baseUrl（正式包）</span>
+              <input id="cfgProdUrl" type="text" placeholder="http://your-prod-api:30200" />
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-group-label">构建与产物输出</div>
+          <div class="form-grid">
+            <label>
+              <span>H5 端口（0 = 自动）</span>
+              <input id="cfgH5Port" type="number" min="0" max="65535" />
+            </label>
+            <label>
+              <span>WGT 输出目录</span>
+              <input id="cfgWgtDir" type="text" placeholder="unpackage/release" />
+            </label>
+            <label class="full">
+              <span>WGT 输出文件名 / 模板（支持 ${appid} ${env} ${version} ${date}）</span>
+              <input id="cfgWgtTpl" type="text" placeholder="${appid}.wgt" />
+            </label>
+            <label class="full">
+              <span>HBuilderX 插件目录</span>
+              <input id="cfgHbxPath" type="text" />
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-group-label">自动化行为</div>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span class="toggle-text">H5 就绪后自动打开默认浏览器</span>
+              <input id="cfgAutoBrowser" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-text">WGT 打包完成后在 Finder 定位产物</span>
+              <input id="cfgAutoFinder" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-text">打包结束还原 config/index.js 后自动切回原分支</span>
+              <input id="cfgRestoreBranch" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="row-end settings-footer">
+        <button id="btnCancelSettings" type="button" class="btn ghost sm">取消</button>
+        <button id="btnSaveSettings" type="button" class="btn primary sm">保存设置</button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- Floating Toast -->
   <div id="toastBar" class="toast hidden" role="status" aria-live="polite"></div>
