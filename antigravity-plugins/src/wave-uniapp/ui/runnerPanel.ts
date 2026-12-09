@@ -182,6 +182,13 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
     }
   }
 
+  function formatRunnerError(raw: string): string {
+    if (/not found|unknown tool/i.test(raw)) {
+      return 'Wave UniApp 后端 MCP 进程还是旧版本，请在 MCP Servers 设置中重启 wave-uniapp_uniapp（或重启 Antigravity）后重试。';
+    }
+    return raw;
+  }
+
   async function callRunner(name: string, args: Record<string, unknown>): Promise<RunnerPanelState | null> {
     try {
       const res = await deps.callServerTool(name, args);
@@ -189,7 +196,7 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
         const errText =
           res.content?.find((c): c is { type: 'text'; text: string } => c.type === 'text' && typeof c.text === 'string')
             ?.text || '操作失败';
-        deps.showToast(errText, true);
+        deps.showToast(formatRunnerError(errText), true);
         return null;
       }
       const next = res.structuredContent?.runner as RunnerPanelState | undefined;
@@ -199,7 +206,7 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
       }
       return null;
     } catch (err) {
-      deps.showToast(err instanceof Error ? err.message : String(err), true);
+      deps.showToast(formatRunnerError(err instanceof Error ? err.message : String(err)), true);
       return null;
     }
   }
