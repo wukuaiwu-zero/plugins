@@ -1,7 +1,6 @@
 import * as fs from 'fs';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { parseJsonc } from './manifestVersion';
+import { listZipEntries, readZipEntryText } from '../shared/zipUtil';
 import {
   WgtFileEntry,
   WgtHealthReport,
@@ -12,12 +11,10 @@ import {
 export type { WgtFileEntry, WgtHealthReport };
 export { formatBytes, formatDeltaBytes };
 
-const execFileAsync = promisify(execFile);
-
 export const SIZE_SURGE_THRESHOLD_BYTES = 1024 * 1024; // 1 MB
 
 /**
- * Inspects a generated .wgt archive in a single `unzip -ZlT` (fallback `unzip -Zl`) invocation:
+ * Inspects a generated .wgt archive using our pure-Node ZIP parser (works on macOS, Windows, Linux without `unzip`):
  * 1. Verifies `manifest.json` sits directly at archive root (not nested in `app-plus/`).
  * 2. Validates `manifest.json` inside the archive is valid JSON with a non-empty `id` (appid).
  * 3. Counts files and extracts Top 5 largest entries by compressed size.
@@ -33,42 +30,17 @@ export async function inspectWgtArchive(
     typeof prevSizeBytes === 'number' && Number.isFinite(prevSizeBytes) ? sizeBytes - prevSizeBytes : null;
   const sizeSurgeWarning = sizeDeltaBytes !== null && sizeDeltaBytes > SIZE_SURGE_THRESHOLD_BYTES;
 
-  const env = { ...process.env, LC_ALL: 'C' };
-
-  // 1. Single unzip call to get both file list and per-file sizes
-  let detailOut: string;
-  try {
-    const res = await execFileAsync('unzip', ['-ZlT', wgtPath], {
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 30000,
-      env,
-    });
-    detailOut = res.stdout;
-  } catch {
-    const res = await execFileAsync('unzip', ['-Zl', wgtPath], {
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 30000,
-      env,
-    });
-    detailOut = res.stdout;
-  }
-
+  const rawEntries = listZipEntries(wgtPath);
   const parsed: WgtFileEntry[] = [];
-  const lineRegex =
-    /^\S+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+(\d+)\s+\S+\s+(?:\d{8}\.\d{6}|(?:\d{2}-\w{3}-\d{2}|\d{4}\w{3}\d{2})\s+\d{2}:\d{2})\s+(.+)$/;
-  for (const rawLine of detailOut.split(/\r?\n/)) {
-    const m = rawLine.match(lineRegex);
-    if (!m) continue;
-    const entryPath = m[3].trim().replace(/^\.\//, '');
-    if (!entryPath || entryPath.endsWith('/') || rawLine.startsWith('d')) continue;
-    const uncompressed = Number.parseInt(m[1], 10);
-    const compressed = Number.parseInt(m[2], 10);
+
+  for (const entry of rawEntries) {
+    if (!entry.path || entry.isDirectory) continue;
     parsed.push({
-      path: entryPath,
-      sizeBytes: uncompressed,
-      compressedBytes: compressed,
-      sizeLabel: formatBytes(uncompressed),
-      compressedLabel: formatBytes(compressed),
+      path: entry.path,
+      sizeBytes: entry.sizeBytes,
+      compressedBytes: entry.compressedBytes,
+      sizeLabel: formatBytes(entry.sizeBytes),
+      compressedLabel: formatBytes(entry.compressedBytes),
     });
   }
 
@@ -90,11 +62,10 @@ export async function inspectWgtArchive(
     );
   } else {
     try {
-      const { stdout: manifestRaw } = await execFileAsync('unzip', ['-p', wgtPath, 'manifest.json'], {
-        maxBuffer: 2 * 1024 * 1024,
-        timeout: 10000,
-        env,
-      });
+      const manifestRaw = readZipEntryText(wgtPath, 'manifest.json');
+      if (manifestRaw === undefined) {
+        throw new Error('未能从压缩包读取 manifest.json');
+      }
       const manifestObj = parseJsonc(manifestRaw);
       const idVal =
         manifestObj && typeof manifestObj === 'object' && typeof manifestObj.id === 'string'

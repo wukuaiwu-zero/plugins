@@ -1,5 +1,7 @@
 .vscode/**
 .vscode-test/**
+antigravity-plugins/**
+docs/**
 src/**
 .gitignore
 tsconfig.json

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawn } from 'child_process';
+import { cleanChildEnv, findExecutableCrossPlatform, spawnCrossPlatform } from '../shared/workspace';
 import { runGit as runGitCore } from './gitHelpers';
 
 export interface GenerateCommitMessageOptions {
@@ -56,39 +56,84 @@ const BINARY_OR_NOISY_EXTS = new Set([
   '.svg',
 ]);
 
+export interface PreparedCommitPrompt {
+  prompt: string;
+  basis: 'staged' | 'all';
+  fileCount: number;
+  recentSampleCount: number;
+}
+
 function findAgyBinary(): string | undefined {
   const candidates: string[] = [];
   if (process.env.AGY_BIN && process.env.AGY_BIN.trim()) {
     candidates.push(process.env.AGY_BIN.trim());
   }
   const home = os.homedir();
-  candidates.push(
-    path.join(home, '.local', 'bin', 'agy'),
-    path.join(home, '.gemini', 'antigravity', 'bin', 'agy'),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
-  );
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
-        return c;
-      }
-    } catch {
-      // ignore
+  if (process.platform === 'win32') {
+    candidates.push(
+      path.join(home, '.local', 'bin', 'agy.exe'),
+      path.join(home, '.local', 'bin', 'agy.cmd'),
+      path.join(home, '.gemini', 'antigravity', 'bin', 'agy.exe'),
+      path.join(home, '.gemini', 'antigravity', 'bin', 'agy.cmd'),
+    );
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(
+        path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+        path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'bin', 'agy.cmd'),
+      );
     }
+  } else {
+    candidates.push(
+      path.join(home, '.local', 'bin', 'agy'),
+      path.join(home, '.gemini', 'antigravity', 'bin', 'agy'),
+      '/opt/homebrew/bin/agy',
+      '/usr/local/bin/agy',
+    );
   }
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    const candidate = path.join(dir, 'agy');
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // ignore
-    }
+  return findExecutableCrossPlatform(['agy'], candidates);
+}
+
+async function runOpenAiCompatiblePrompt(prompt: string, timeoutMs = 45_000): Promise<string> {
+  const apiKey = process.env.WAVE_AI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('未配置 WAVE_AI_API_KEY');
   }
-  return undefined;
+  const baseUrl = (process.env.WAVE_AI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const model = process.env.WAVE_AI_MODEL?.trim() || 'gpt-4o-mini';
+  const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.2,
+      messages: [
+        {
+          role: 'user',
+          content: prompt,
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`OpenAI 兼容接口请求失败 (HTTP ${resp.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const data = (await resp.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = data?.choices?.[0]?.message?.content;
+  if (!content || !content.trim()) {
+    throw new Error('OpenAI 兼容接口未返回有效内容');
+  }
+  return content;
 }
 
 function unquoteGitPath(raw: string): string {
@@ -114,7 +159,7 @@ interface ParsedStatusEntry {
 
 function parsePorcelainStatus(raw: string): ParsedStatusEntry[] {
   const entries: ParsedStatusEntry[] = [];
-  for (const line of raw.split('\n')) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line || line.length < 4) continue;
     const x = line[0];
     const y = line[1];
@@ -208,15 +253,18 @@ function parseAgyJsonOutput(stdout: string): { response?: string; status?: strin
 function runAgyPrompt(agyBin: string, prompt: string, timeoutMs = 55_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const home = os.homedir();
-    const extraPaths = [path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
-    const curPath = process.env.PATH || '/usr/bin:/bin';
-    const mergedPath = [...extraPaths.filter((p) => !curPath.includes(p)), curPath].join(path.delimiter);
+    const extraPaths =
+      process.platform === 'win32'
+        ? [path.join(home, '.local', 'bin')]
+        : [path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+    const curPath = process.env.PATH || (process.platform === 'win32' ? '' : '/usr/bin:/bin');
+    const mergedPath = [...extraPaths.filter((p) => !curPath.includes(p)), curPath].filter(Boolean).join(path.delimiter);
 
-    const env: NodeJS.ProcessEnv = {
+    const env: NodeJS.ProcessEnv = cleanChildEnv({
       ...process.env,
       PATH: mergedPath,
       LANG: process.env.LANG || 'zh_CN.UTF-8',
-    };
+    });
     delete env.ANTIGRAVITY_CONVERSATION_ID;
     delete env.ANTIGRAVITY_TRAJECTORY_ID;
     delete env.ANTIGRAVITY_SOURCE_METADATA;
@@ -233,9 +281,10 @@ function runAgyPrompt(agyBin: string, prompt: string, timeoutMs = 55_000): Promi
       prompt,
     ];
 
-    const child = spawn(agyBin, args, {
+    const child = spawnCrossPlatform(agyBin, args, {
       cwd: os.tmpdir(),
       env,
+      useProcessGroup: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -313,16 +362,10 @@ function runAgyPrompt(agyBin: string, prompt: string, timeoutMs = 55_000): Promi
   });
 }
 
-export async function generateCommitMessage(
+export async function prepareCommitPrompt(
   repoRoot: string,
   opts: GenerateCommitMessageOptions = {},
-): Promise<GenerateCommitMessageResult> {
-  const startedAt = Date.now();
-  const agyBin = findAgyBinary();
-  if (!agyBin) {
-    throw new Error('未在本机检测到 agy CLI（~/.local/bin/agy），无法直接调用 AI 生成提交说明');
-  }
-
+): Promise<PreparedCommitPrompt> {
   const runGit = (args: string[]) =>
     runGitCore(repoRoot, args, {
       defaultBypassProxy: opts.defaultBypassProxy ?? true,
@@ -461,7 +504,32 @@ export async function generateCommitMessage(
   }
 
   const prompt = sections.join('\n');
-  const rawResponse = await runAgyPrompt(agyBin, prompt);
+  return {
+    prompt,
+    basis,
+    fileCount: targetEntries.length,
+    recentSampleCount: recentCommits.length,
+  };
+}
+
+export async function generateCommitMessage(
+  repoRoot: string,
+  opts: GenerateCommitMessageOptions = {},
+): Promise<GenerateCommitMessageResult> {
+  const startedAt = Date.now();
+  const hasOpenAiKey = Boolean(process.env.WAVE_AI_API_KEY?.trim());
+  const agyBin = hasOpenAiKey ? undefined : findAgyBinary();
+
+  if (!hasOpenAiKey && !agyBin) {
+    throw new Error(
+      '未检测到可用的 AI 生成通道：请在 VS Code 设置中配置 waveIde.aiApiKey（OpenAI 兼容接口）、启用 Copilot 模型，或安装 agy CLI。',
+    );
+  }
+
+  const prepared = await prepareCommitPrompt(repoRoot, opts);
+  const rawResponse = hasOpenAiKey
+    ? await runOpenAiCompatiblePrompt(prepared.prompt)
+    : await runAgyPrompt(agyBin!, prepared.prompt);
   const message = cleanGeneratedCommitMessage(rawResponse);
   if (!message) {
     throw new Error('AI 未返回有效的提交说明，请重试');
@@ -469,9 +537,9 @@ export async function generateCommitMessage(
 
   return {
     message,
-    basis,
-    fileCount: targetEntries.length,
-    recentSampleCount: recentCommits.length,
+    basis: prepared.basis,
+    fileCount: prepared.fileCount,
+    recentSampleCount: prepared.recentSampleCount,
     durationMs: Date.now() - startedAt,
   };
 }

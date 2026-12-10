@@ -1,8 +1,15 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawn, ChildProcess } from 'child_process';
-import { loadState, saveState, openExternalUrl } from '../shared/workspace';
+import { ChildProcess } from 'child_process';
+import {
+  cleanChildEnv,
+  killProcessTree,
+  loadState,
+  openExternalUrl,
+  saveState,
+  spawnCrossPlatform,
+} from '../shared/workspace';
 import {
   DevRunnerPackageManager,
   DevRunnerSnapshot,
@@ -207,32 +214,57 @@ function resolvePackageManagerRuntime(
   addDir(path.join(home, '.local', 'bin'));
   addDir(path.join(home, '.bun', 'bin'));
   addDir(path.join(home, '.volta', 'bin'));
-  addDir(path.join(home, 'Library', 'pnpm'));
-  addDir(path.join(home, '.pnpm-global', 'bin'));
-  const nvmDir = path.join(home, '.nvm', 'versions', 'node');
-  if (fs.existsSync(nvmDir)) {
-    try {
-      const versions = fs
-        .readdirSync(nvmDir)
-        .filter((v) => !v.startsWith('.'))
-        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-      for (const v of versions) {
-        addDir(path.join(nvmDir, v, 'bin'));
-      }
-    } catch {
-      // ignore
+  if (process.platform === 'win32') {
+    if (process.env.APPDATA) {
+      addDir(path.join(process.env.APPDATA, 'npm'));
     }
+    if (process.env.LOCALAPPDATA) {
+      addDir(path.join(process.env.LOCALAPPDATA, 'pnpm'));
+      addDir(path.join(process.env.LOCALAPPDATA, 'Volta', 'bin'));
+      addDir(path.join(process.env.LOCALAPPDATA, 'fnm_multishells'));
+    }
+    if (process.env.ProgramFiles) {
+      addDir(path.join(process.env.ProgramFiles, 'nodejs'));
+    }
+    if (process.env.NVM_SYMLINK) {
+      addDir(process.env.NVM_SYMLINK);
+    }
+    addDir('C:\\Program Files\\nodejs');
+  } else {
+    addDir(path.join(home, 'Library', 'pnpm'));
+    addDir(path.join(home, '.pnpm-global', 'bin'));
+    const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+    if (fs.existsSync(nvmDir)) {
+      try {
+        const versions = fs
+          .readdirSync(nvmDir)
+          .filter((v) => !v.startsWith('.'))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        for (const v of versions) {
+          addDir(path.join(nvmDir, v, 'bin'));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    addDir('/opt/homebrew/bin');
+    addDir('/usr/local/bin');
+    addDir('/usr/bin');
+    addDir('/bin');
   }
-  addDir('/opt/homebrew/bin');
-  addDir('/usr/local/bin');
-  addDir('/usr/bin');
-  addDir('/bin');
 
   const findBin = (name: DevRunnerPackageManager): string | null => {
-    const fileName = process.platform === 'win32' ? `${name}.cmd` : name;
+    const fileNames =
+      process.platform === 'win32'
+        ? name === 'bun'
+          ? ['bun.exe', 'bun.cmd']
+          : [`${name}.cmd`, `${name}.exe`, `${name}.bat`]
+        : [name];
     for (const d of dirs) {
-      const candidate = path.join(d, fileName);
-      if (isExecutableFile(candidate)) return candidate;
+      for (const fileName of fileNames) {
+        const candidate = path.join(d, fileName);
+        if (isExecutableFile(candidate)) return candidate;
+      }
     }
     return null;
   };
@@ -258,12 +290,12 @@ function resolvePackageManagerRuntime(
     path.join(projectRoot, 'node_modules', '.bin'),
   ];
 
-  const env: NodeJS.ProcessEnv = {
+  const env: NodeJS.ProcessEnv = cleanChildEnv({
     ...process.env,
     PATH: finalDirs.join(path.delimiter),
     FORCE_COLOR: '0',
     NO_COLOR: '1',
-  };
+  });
 
   return { binPath: finalBin, pm: resolvedPm, env, fellBackToNpm };
 }
@@ -316,16 +348,7 @@ function extractDevErrorSummary(logs: string[]): string | undefined {
 }
 
 function killProcessGroup(proc: ChildProcess | undefined, signal: NodeJS.Signals = 'SIGTERM'): void {
-  if (!proc || !proc.pid) return;
-  try {
-    process.kill(-proc.pid, signal);
-  } catch {
-    try {
-      proc.kill(signal);
-    } catch {
-      // ignore already-exited
-    }
-  }
+  killProcessTree(proc, signal, false);
 }
 
 function isProcAlive(proc: ChildProcess | undefined): boolean {
@@ -663,10 +686,10 @@ export class DevRunnerManager {
       }
       pushDevLog(entry, '--------------------------------------------------');
 
-      const child = spawn(binPath, ['run', script], {
+      const child = spawnCrossPlatform(binPath, ['run', script], {
         cwd: resolved,
         env,
-        detached: true,
+        useProcessGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       entry.proc = child;

@@ -1,9 +1,8 @@
 import {
-  App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
+  createHostBridge,
+} from '../../shared/hostBridge';
 import { renderQrSvg } from './qrcode';
 import { initRunnerPanel } from './runnerPanel';
 import {
@@ -161,7 +160,7 @@ let isPointerSelectingLog = false;
 let lastProjectsSig = '';
 let lastDiagSig = '';
 
-const app = new App({ name: 'Wave UniApp', version: '1.0.0' }, {});
+const host = createHostBridge({ name: 'Wave UniApp', version: '1.0.0' });
 
 function inferThemeFromColor(raw?: string): 'light' | 'dark' | undefined {
   if (!raw) return undefined;
@@ -417,18 +416,10 @@ function renderQrDrawer(snap: UniSnapshot) {
   }
 }
 
-async function openFileInHost(absPath: string) {
-  try {
-    const res = await app.request(
-      {
-        method: 'com.google.antigravity/toggle-aux-pane',
-        params: { tabType: 'fileView', uri: `file://${encodeURI(absPath)}` },
-      } as never,
-      z.object({ isError: z.boolean().optional() }).passthrough(),
-    );
-    if (res?.isError) showToast('请在对话右侧面板中打开此文件');
-  } catch {
-    showToast('当前视图不支持打开宿主文件标签页');
+async function openFileInHost(absPath: string, line?: number) {
+  const res = await host.openFile(absPath, line);
+  if (!res.ok) {
+    showToast(res.message || '当前视图不支持打开宿主文件标签页');
   }
 }
 
@@ -588,7 +579,7 @@ function renderRecentWgts(list: WgtRecord[]) {
   }
 }
 
-function renderState(snap: UniSnapshot) {
+function renderState(snap: UniSnapshot, opts?: { skipRunnerRender?: boolean }) {
   currentState = snap;
 
   const projectsSig = `${snap.activeProject?.rootDir || ''}|${snap.projects
@@ -749,7 +740,7 @@ function renderState(snap: UniSnapshot) {
           fileEl.textContent = `${d.filePath}${d.line ? `:${d.line}` : ''}`;
           if (d.absPath) {
             fileEl.style.cursor = 'pointer';
-            fileEl.addEventListener('click', () => void openFileInHost(d.absPath!));
+            fileEl.addEventListener('click', () => void openFileInHost(d.absPath!, d.line));
           }
           body.appendChild(fileEl);
         }
@@ -1026,7 +1017,7 @@ function renderState(snap: UniSnapshot) {
   desiredPollIntervalMs = fastPoll ? 1200 : slowPoll ? 3000 : 0;
   logLiveDot.classList.toggle('hidden', desiredPollIntervalMs === 0);
   uniappTabDot.classList.toggle('hidden', !(fastPoll || slowPoll));
-  if (snap.runner) {
+  if (!opts?.skipRunnerRender && snap.runner) {
     runnerPanel.render(snap.runner);
   }
   syncTimers();
@@ -1078,7 +1069,7 @@ async function pollRuntimeOnce() {
   pollInFlight = true;
   const seqAtStart = actionSeq;
   try {
-    const res = await app.callServerTool({ name: 'app_poll_runtime', arguments: {} });
+    const res = await host.callServerTool('app_poll_runtime', {});
     if (seqAtStart !== actionSeq || !currentState) return;
     if (res.isError || !res.structuredContent) return;
 
@@ -1106,7 +1097,7 @@ async function pollRuntimeOnce() {
       logs: runtime.logs,
     };
 
-    renderState(merged);
+    renderState(merged, { skipRunnerRender: true });
     if (typeof runtime.runnerRunningCount === 'number') {
       updateRunnerTabBadge(runtime.runnerRunningCount);
     }
@@ -1116,7 +1107,7 @@ async function pollRuntimeOnce() {
       (wasMpBuilding && !runtime.mpWeixin.building) ||
       (wasH5Starting && runtime.h5.status !== 'starting')
     ) {
-      void callTool('app_get_state', {});
+      void callTool('app_get_state', { projectPath: currentState.activeProject?.rootDir });
     }
   } catch {
     // Silent on background poll errors to avoid spamming toasts
@@ -1128,7 +1119,7 @@ async function pollRuntimeOnce() {
 async function callTool(name: string, args: Record<string, unknown>) {
   const seq = ++actionSeq;
   try {
-    const res = await app.callServerTool({ name, arguments: args });
+    const res = await host.callServerTool(name, args);
     if (res.isError) {
       const errText =
         res.content?.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text || '操作失败';
@@ -1148,53 +1139,10 @@ async function callTool(name: string, args: Record<string, unknown>) {
   }
 }
 
-let activeProjectSyncInFlight = false;
-let activeProjectSyncTimer: number | null = null;
-
-async function syncActiveProjectOnce(opts?: { silentToast?: boolean }) {
-  if (document.hidden || activeProjectSyncInFlight || activeTab !== 'uniapp') return;
-  activeProjectSyncInFlight = true;
-  try {
-    const res = await app.callServerTool({ name: 'app_get_active_project', arguments: {} });
-    if (res.isError || !res.structuredContent) return;
-    const nextRoot =
-      typeof (res.structuredContent as { activeRoot?: unknown }).activeRoot === 'string'
-        ? ((res.structuredContent as { activeRoot: string }).activeRoot || '')
-        : '';
-    const curRoot = currentState?.activeProject?.rootDir || '';
-    if (nextRoot && nextRoot !== curRoot) {
-      const stateRes = await callTool('app_get_state', {});
-      const nextSnap = stateRes?.structuredContent as unknown as UniSnapshot | undefined;
-      if (!opts?.silentToast && nextSnap?.activeProject?.displayName) {
-        showToast(`已联动切换到项目：${nextSnap.activeProject.displayName}`);
-      }
-    }
-  } catch {
-    // ignore background sync error
-  } finally {
-    activeProjectSyncInFlight = false;
-  }
-}
-
-function syncProjectPollTimer() {
-  if (!document.hidden) {
-    if (activeProjectSyncTimer === null) {
-      activeProjectSyncTimer = window.setInterval(() => void syncActiveProjectOnce(), 2500);
-    }
-  } else if (activeProjectSyncTimer !== null) {
-    window.clearInterval(activeProjectSyncTimer);
-    activeProjectSyncTimer = null;
-  }
-}
-
-window.addEventListener('focus', () => void syncActiveProjectOnce());
-
 document.addEventListener('visibilitychange', () => {
   syncTimers();
-  syncProjectPollTimer();
   if (!document.hidden && currentState) {
     updateElapsedDisplay();
-    void syncActiveProjectOnce();
     if (desiredPollIntervalMs > 0) {
       void pollRuntimeOnce();
     }
@@ -1204,10 +1152,6 @@ document.addEventListener('visibilitychange', () => {
 const cleanupAllTimers = () => {
   clearRuntimeTimers();
   runnerPanel.dispose();
-  if (activeProjectSyncTimer !== null) {
-    window.clearInterval(activeProjectSyncTimer);
-    activeProjectSyncTimer = null;
-  }
   if (toastTimer) {
     window.clearTimeout(toastTimer);
     toastTimer = null;
@@ -1218,7 +1162,6 @@ const cleanupAllTimers = () => {
   }
 };
 window.addEventListener('pagehide', cleanupAllTimers);
-syncProjectPollTimer();
 window.addEventListener('beforeunload', cleanupAllTimers);
 
 btnRefresh.addEventListener('click', () => {
@@ -1229,7 +1172,7 @@ btnRefresh.addEventListener('click', () => {
   if (activeTab === 'runner') {
     void runnerPanel.refresh();
   } else {
-    void callTool('app_get_state', {});
+    void callTool('app_get_state', { projectPath: currentState?.activeProject?.rootDir });
   }
 });
 btnSettings.addEventListener('click', () => setSettingsOpen(!settingsPanel.open));
@@ -1265,7 +1208,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
     // Fall through to host system clipboard tool
   }
   try {
-    const res = await app.callServerTool({ name: 'app_copy_text', arguments: { text } });
+    const res = await host.callServerTool('app_copy_text', { text });
     return !res.isError;
   } catch {
     return false;
@@ -1428,7 +1371,7 @@ document.addEventListener('selectionchange', () => {
 logBox.addEventListener('copy', () => {
   const selected = getLogSelectedText();
   if (selected) {
-    void app.callServerTool({ name: 'app_copy_text', arguments: { text: selected } }).catch(() => undefined);
+    void host.callServerTool('app_copy_text', { text: selected }).catch(() => undefined);
   }
 });
 
@@ -1499,23 +1442,19 @@ tabRunner.addEventListener('click', () => switchModeTab('runner'));
 async function sendPromptToAi(title: string, promptText: string) {
   if (canSendMessage) {
     try {
-      await app.sendMessage({
-        role: 'user',
-        content: [{ type: 'text', text: promptText }],
-      });
-      showToast('已发送诊断信息到当前对话');
-      return;
+      const sent = await host.sendMessage(promptText);
+      if (sent.ok) {
+        showToast(sent.feedback || '已发送诊断信息到当前对话');
+        return;
+      }
     } catch {
       // Fall through to clipboard fallback if host rejects message
     }
   } else if (currentState?.hostBridge?.canCreateConversation) {
     try {
-      const res = await app.callServerTool({
-        name: 'app_create_ai_fix_conversation',
-        arguments: {
-          title,
-          prompt: promptText,
-        },
+      const res = await host.callServerTool('app_create_ai_fix_conversation', {
+        title,
+        prompt: promptText,
       });
       if (!res.isError) {
         showToast('已新建 AI 对话并发送报错诊断，请在左侧对话列表查看');
@@ -1528,7 +1467,7 @@ async function sendPromptToAi(title: string, promptText: string) {
 
   const copied = await copyToClipboard(promptText);
   if (copied) {
-    showToast('已复制报错诊断提示词，可直接粘贴到任意 AI 对话（右侧面板打开可一键直发）');
+    showToast('已复制报错诊断提示词，可直接粘贴到任意 AI 对话');
   } else {
     showToast('复制失败，请手动选中日志复制', true);
   }
@@ -1547,12 +1486,7 @@ async function sendFixRequestToAi() {
 }
 
 const runnerPanel = initRunnerPanel({
-  callServerTool: (name, args) =>
-    app.callServerTool({ name, arguments: args }) as Promise<{
-      isError?: boolean;
-      content?: Array<{ type: string; text?: string }>;
-      structuredContent?: Record<string, unknown>;
-    }>,
+  callServerTool: (name, args) => host.callServerTool(name, args),
   showToast,
   copyToClipboard,
   sendAiFix: sendPromptToAi,
@@ -1572,12 +1506,17 @@ const runnerPanel = initRunnerPanel({
     };
   },
   onRunningCountChanged: updateRunnerTabBadge,
+  onStateChange: (nextRunner) => {
+    if (currentState) {
+      currentState = { ...currentState, runner: nextRunner };
+    }
+  },
 });
 
 btnFixDiagAi.addEventListener('click', () => void sendFixRequestToAi());
 btnSendErrorAi.addEventListener('click', () => void sendFixRequestToAi());
 
-app.ontoolresult = (result) => {
+host.setOnToolResult((result) => {
   if (result.structuredContent) {
     const snap = result.structuredContent as unknown as UniSnapshot;
     renderState(snap);
@@ -1585,9 +1524,9 @@ app.ontoolresult = (result) => {
       switchModeTab(snap.initialTab, { skipRefresh: true });
     }
   }
-};
+});
 
-app.onhostcontextchanged = (ctx) => {
+host.setOnHostContextChanged((ctx) => {
   if (
     ctx.theme ||
     ctx.styles?.variables?.['--color-background-primary'] ||
@@ -1596,11 +1535,11 @@ app.onhostcontextchanged = (ctx) => {
     syncTheme(ctx.theme, ctx.styles?.variables);
   }
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+});
 
 async function init() {
-  await app.connect();
-  const ctx = app.getHostContext();
+  await host.connect();
+  const ctx = host.getHostContext();
   if (
     ctx?.theme ||
     ctx?.styles?.variables?.['--color-background-primary'] ||
@@ -1609,7 +1548,7 @@ async function init() {
     syncTheme(ctx?.theme, ctx?.styles?.variables);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  canSendMessage = Boolean(app.getHostCapabilities()?.message);
+  canSendMessage = host.canSendMessage();
   runnerPanel.refreshCapabilities();
   if (currentState) {
     renderState(currentState);

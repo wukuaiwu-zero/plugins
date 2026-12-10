@@ -6,7 +6,7 @@ description: Antigravity App 中的全中文轻量 AI-Native Git 可视化面板
 # Wave GitLess
 
 当用户想进行 Git 仓库可视化分析、提交或故障排查时，调用 `open_gitless_panel` 打开交互式面板：
-- **务必优先传入当前工作区绝对路径作为 `repoPath`**（便于侧边栏与全局面板自动联动当前项目）；支持可选参数 `initialFile`（打开后直接跳转到指定文件的逐行追溯视图）。
+- 优先传入目标仓库路径作为 `repoPath`（不传时默认沿用上次在面板中选择的仓库）；支持可选参数 `initialFile`（打开后直接跳转到指定文件的逐行追溯视图）。
 
 ## v1.0.0 核心能力概览
 

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { cleanChildEnv } from '../shared/workspace';
 
 const execFileAsync = promisify(execFile);
 
@@ -107,13 +108,30 @@ export async function detectPrivateRemote(cwd: string): Promise<boolean> {
 
 const NETWORK_GIT_SUBCOMMANDS = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote']);
 
+function resolveGitBinary(): string {
+  if (process.platform === 'win32') {
+    const candidates = [
+      process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'Git', 'cmd', 'git.exe') : '',
+      process.env['ProgramFiles(x86)'] ? path.join(process.env['ProgramFiles(x86)'], 'Git', 'cmd', 'git.exe') : '',
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'cmd', 'git.exe') : '',
+      'C:\\Program Files\\Git\\cmd\\git.exe',
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return 'git';
+}
+
+const GIT_BIN = resolveGitBinary();
+
 export function buildGitEnv(bypassProxy: boolean): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
+  const env: NodeJS.ProcessEnv = cleanChildEnv({
     ...process.env,
     LC_ALL: 'C',
     GIT_TERMINAL_PROMPT: '0',
     GCM_INTERACTIVE: 'never',
-  };
+  });
   if (bypassProxy) {
     for (const key of PROXY_ENV_KEYS) {
       delete env[key];
@@ -136,11 +154,12 @@ export async function runGit(
   if (shouldBypass) {
     prefixArgs.push('-c', 'http.proxy=', '-c', 'https.proxy=', '-c', 'core.gitproxy=');
   }
-  const { stdout } = await execFileAsync('git', [...prefixArgs, ...args], {
+  const { stdout } = await execFileAsync(GIT_BIN, [...prefixArgs, ...args], {
     cwd,
     maxBuffer: 25 * 1024 * 1024,
     env: buildGitEnv(shouldBypass),
     timeout,
+    windowsHide: true,
   });
   return stdout;
 }
@@ -148,13 +167,14 @@ export async function runGit(
 export function runGitWithInput(cwd: string, args: string[], input: string, timeoutMs = 30_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      'git',
+      GIT_BIN,
       ['-c', 'core.quotepath=false', ...args],
       {
         cwd,
         maxBuffer: 20 * 1024 * 1024,
         env: buildGitEnv(false),
         timeout: timeoutMs,
+        windowsHide: true,
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -174,9 +194,12 @@ export function runGitWithInput(cwd: string, args: string[], input: string, time
 export function resolveSafeRepoPath(repoRoot: string, relPath: string, allowRoot = false): string {
   const rootResolved = path.resolve(repoRoot);
   const abs = path.resolve(rootResolved, relPath);
-  if (abs === rootResolved) {
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rootCmp = norm(rootResolved);
+  const absCmp = norm(abs);
+  if (absCmp === rootCmp) {
     if (!allowRoot) throw new Error('非法文件路径');
-  } else if (!abs.startsWith(rootResolved + path.sep)) {
+  } else if (!absCmp.startsWith(rootCmp + path.sep)) {
     throw new Error('非法文件路径');
   }
 
@@ -187,7 +210,11 @@ export function resolveSafeRepoPath(repoRoot: string, relPath: string, allowRoot
     // fallback to resolved path
   }
 
-  const isInsideRealRoot = (p: string) => p.startsWith(realRoot + path.sep) || (allowRoot && p === realRoot);
+  const realRootCmp = norm(realRoot);
+  const isInsideRealRoot = (p: string) => {
+    const pCmp = norm(p);
+    return pCmp.startsWith(realRootCmp + path.sep) || (allowRoot && pCmp === realRootCmp);
+  };
 
   try {
     const realTarget = fs.realpathSync(abs);

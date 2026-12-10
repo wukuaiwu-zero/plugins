@@ -1,11 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { spawn, execFile, ChildProcess } from 'child_process';
+import { execFile, ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { RootsListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   getDataDir,
@@ -13,15 +12,18 @@ import {
   saveState,
   atomicWriteFileSync,
   rememberPath,
-  readLatestHostWorkspace,
-  fileUriToLocalPath,
   discoverCandidateFolders,
-  pickMacFolder,
+  pickFolder,
   revealInFinder,
   openExternalUrl,
   copyTextToSystemClipboard,
   parseArgValue,
+  cleanChildEnv,
+  spawnCrossPlatform,
+  killProcessTree,
+  findExecutableCrossPlatform,
 } from '../shared/workspace';
+import { createZipFromDir } from '../shared/zipUtil';
 import {
   BuildEnvProfile,
   EnvProfileSettings,
@@ -68,9 +70,56 @@ const execFileAsync = promisify(execFile);
 const APP_URI = 'ui://wave-uniapp/app.html';
 const DATA_DIR = getDataDir('wave-uniapp');
 const UI_HTML_PATH = parseArgValue('--ui_html=') || path.resolve(__dirname, '..', 'ui', 'app.html');
-const WECHAT_DEVTOOLS_CLI = '/Applications/wechatwebdevtools.app/Contents/MacOS/cli';
+function detectDefaultHbxPluginsPath(): string {
+  const fromEnv = process.env.WAVE_HBX_PLUGINS_PATH?.trim();
+  if (fromEnv) return fromEnv;
+  if (process.platform === 'win32') {
+    const candidates = [
+      'D:\\HBuilderX\\plugins',
+      'C:\\HBuilderX\\plugins',
+      'E:\\HBuilderX\\plugins',
+      process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'HBuilderX', 'plugins') : '',
+      process.env['ProgramFiles(x86)'] ? path.join(process.env['ProgramFiles(x86)'], 'HBuilderX', 'plugins') : '',
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'HBuilderX', 'plugins') : '',
+      path.join(os.homedir(), 'HBuilderX', 'plugins'),
+      path.join(os.homedir(), 'Desktop', 'HBuilderX', 'plugins'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return 'D:\\HBuilderX\\plugins';
+  }
+  return '/Applications/HBuilderX.app/Contents/HBuilderX/plugins';
+}
+
+function findWechatDevToolsCli(): string | null {
+  const fromEnv = process.env.WAVE_WECHAT_DEVTOOLS_CLI?.trim();
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  if (process.platform === 'win32') {
+    const candidates = [
+      'C:\\Program Files (x86)\\Tencent\\微信web开发者工具\\cli.bat',
+      'C:\\Program Files\\Tencent\\微信web开发者工具\\cli.bat',
+      'D:\\微信web开发者工具\\cli.bat',
+      'D:\\Program Files (x86)\\Tencent\\微信web开发者工具\\cli.bat',
+      'D:\\Program Files\\Tencent\\微信web开发者工具\\cli.bat',
+      process.env.LOCALAPPDATA
+        ? path.join(process.env.LOCALAPPDATA, 'Programs', '微信web开发者工具', 'cli.bat')
+        : '',
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+  const macCli = '/Applications/wechatwebdevtools.app/Contents/MacOS/cli';
+  return fs.existsSync(macCli) ? macCli : null;
+}
+
+function getHbxNodeBinPath(pluginsRoot: string): string {
+  return path.join(pluginsRoot, 'node', process.platform === 'win32' ? 'node.exe' : 'node');
+}
+
 const BUILD_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
-const ZIP_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
 
 // eslint-disable-next-line no-control-regex
 const ANSI_REGEX = /\u001b\[[0-9;]*[a-zA-Z]/g;
@@ -91,7 +140,7 @@ class WgtCancelledError extends Error {
 }
 
 const DEFAULT_SETTINGS: UniAppSettings = {
-  hbxPluginsPath: '/Applications/HBuilderX.app/Contents/HBuilderX/plugins',
+  hbxPluginsPath: detectDefaultHbxPluginsPath(),
   h5Port: 0,
   autoOpenBrowser: true,
   wgtOutputDir: 'unpackage/release',
@@ -213,7 +262,18 @@ function inspectUniAppDir(rootDir: string): UniAppProject | undefined {
 function getSettings(): UniAppSettings {
   const st = loadState(DATA_DIR);
   const raw = (st.extra?.settings || {}) as Partial<UniAppSettings>;
-  return { ...DEFAULT_SETTINGS, ...raw };
+  const merged = { ...DEFAULT_SETTINGS, ...raw };
+  const envHbx = process.env.WAVE_HBX_PLUGINS_PATH?.trim();
+  if (envHbx && (!raw.hbxPluginsPath || !fs.existsSync(raw.hbxPluginsPath))) {
+    merged.hbxPluginsPath = envHbx;
+  }
+  if (merged.hbxPluginsPath && !fs.existsSync(merged.hbxPluginsPath)) {
+    const auto = detectDefaultHbxPluginsPath();
+    if (fs.existsSync(auto)) {
+      merged.hbxPluginsPath = auto;
+    }
+  }
+  return merged;
 }
 
 function updateSettings(patch: Partial<UniAppSettings>): UniAppSettings {
@@ -427,32 +487,7 @@ function appendNodeOption(existing: string | undefined, opt: string): string {
 }
 
 function killGroup(proc: ChildProcess | undefined, escalateKill = false): void {
-  if (!proc || !proc.pid) return;
-  const pid = proc.pid;
-  try {
-    process.kill(-pid, 'SIGTERM');
-  } catch {
-    try {
-      proc.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
-  }
-  if (escalateKill) {
-    const timer = setTimeout(() => {
-      try {
-        process.kill(-pid, 'SIGKILL');
-      } catch {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    }, 1200);
-    timer.unref();
-    proc.once('exit', () => clearTimeout(timer));
-  }
+  killProcessTree(proc, 'SIGTERM', escalateKill);
 }
 
 function isPrivateLanIpv4(ip: string): boolean {
@@ -542,27 +577,7 @@ function buildLanUrl(localUrl: string | undefined, lanIp: string | undefined): s
 }
 
 function findExecutable(names: string[], extraCandidates: string[]): string | null {
-  for (const candidate of extraCandidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // continue
-    }
-  }
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    for (const name of names) {
-      const full = path.join(dir, name);
-      try {
-        fs.accessSync(full, fs.constants.X_OK);
-        return full;
-      } catch {
-        // continue
-      }
-    }
-  }
-  return null;
+  return findExecutableCrossPlatform(names, extraCandidates) ?? null;
 }
 
 async function detectGitConflicts(projectDir: string): Promise<BuildDiagnostic[]> {
@@ -571,6 +586,7 @@ async function detectGitConflicts(projectDir: string): Promise<BuildDiagnostic[]
     const { stdout } = await execFileAsync('git', ['diff', '--name-only', '--diff-filter=U'], {
       cwd: projectDir,
       maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
     });
     const files = stdout
       .split(/\r?\n/)
@@ -761,7 +777,6 @@ function getDiscoveredRunnerProjects(
   activeProjectRoot?: string;
 } {
   const runnerState = loadRunnerPaths();
-  const hostWs = readLatestHostWorkspace(DATA_DIR);
   const candidates = new Set<string>();
 
   const resolvedPreferred = findRunnableNodeRootSync(preferredPath);
@@ -769,26 +784,6 @@ function getDiscoveredRunnerProjects(
 
   for (const running of devRunner.getRunningProjects()) {
     if (fs.existsSync(running.projectRoot)) candidates.add(path.resolve(running.projectRoot));
-  }
-
-  let hostNodeRoot: string | undefined;
-  if (hostWs) {
-    for (const p of hostWs.workspacePaths) {
-      const root = findRunnableNodeRootSync(p);
-      if (root) {
-        if (!hostNodeRoot) hostNodeRoot = root;
-        candidates.add(root);
-      }
-    }
-  }
-
-  let mcpNodeRoot: string | undefined;
-  for (const p of cachedMcpRootPaths) {
-    const root = findRunnableNodeRootSync(p);
-    if (root) {
-      if (!mcpNodeRoot) mcpNodeRoot = root;
-      candidates.add(root);
-    }
   }
 
   const savedActive =
@@ -841,21 +836,7 @@ function getDiscoveredRunnerProjects(
     return { projects, activeProjectRoot };
   }
 
-  const savedTs = savedActive ? runnerState.activeUpdatedAt || 0 : 0;
-  const hostTs = hostNodeRoot ? hostWs?.updatedAt || 0 : 0;
-  const mcpTs = mcpNodeRoot ? cachedMcpRootsUpdatedAt : 0;
-
-  if (mcpNodeRoot && mcpTs > savedTs && mcpTs >= hostTs) {
-    activeProjectRoot = mcpNodeRoot;
-    if (opts?.remember !== false) {
-      rememberRunnerPath(mcpNodeRoot, { updatedAt: mcpTs });
-    }
-  } else if (hostNodeRoot && (!savedActive || hostTs > savedTs)) {
-    activeProjectRoot = hostNodeRoot;
-    if (opts?.remember !== false) {
-      rememberRunnerPath(hostNodeRoot, { updatedAt: hostTs });
-    }
-  } else if (savedActive) {
+  if (savedActive) {
     activeProjectRoot = savedActive;
   } else {
     activeProjectRoot = projects[0]?.rootDir;
@@ -904,10 +885,12 @@ function buildSpawnSpec(
 ) {
   const cfg = getSettings();
   const port = portOverride !== undefined ? portOverride : cfg.h5Port;
-  const baseEnv: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: '0' };
+  const baseEnv: NodeJS.ProcessEnv = cleanChildEnv({ ...process.env, FORCE_COLOR: '0' });
 
   if (project.mode === 'cli-vite' || project.mode === 'cli-webpack') {
     const pm = project.packageManager;
+    const pmCmd =
+      findExecutable([pm], []) || (process.platform === 'win32' ? `${pm}.cmd` : pm);
     if (target === 'h5-dev') {
       const script = project.h5DevScript || 'dev:h5';
       const extraArgs: string[] = [];
@@ -923,14 +906,14 @@ function buildSpawnSpec(
             ? ['run', script, ...extraArgs]
             : ['run', script, '--', ...extraArgs]
           : ['run', script];
-      return { command: pm, args, cwd: project.rootDir, env: baseEnv, expectedOutDir: undefined as string | undefined };
+      return { command: pmCmd, args, cwd: project.rootDir, env: baseEnv, expectedOutDir: undefined as string | undefined };
     }
     if (target === 'mp-weixin-build') {
       if (!project.mpWeixinBuildScript) {
         throw new Error('CLI 项目 package.json 中未找到 build:mp-weixin 脚本，无法编译微信小程序。');
       }
       return {
-        command: pm,
+        command: pmCmd,
         args: ['run', project.mpWeixinBuildScript],
         cwd: project.rootDir,
         env: baseEnv,
@@ -938,13 +921,13 @@ function buildSpawnSpec(
       };
     }
     const script = project.appBuildScript || (project.mode === 'cli-vite' ? 'build:app' : 'build:app-plus');
-    return { command: pm, args: ['run', script], cwd: project.rootDir, env: baseEnv, expectedOutDir: undefined as string | undefined };
+    return { command: pmCmd, args: ['run', script], cwd: project.rootDir, env: baseEnv, expectedOutDir: undefined as string | undefined };
   }
 
   const pluginsRoot = cfg.hbxPluginsPath.trim();
-  const nodeBin = path.join(pluginsRoot, 'node', 'node');
+  const nodeBin = getHbxNodeBinPath(pluginsRoot);
   if (!fs.existsSync(nodeBin)) throw new Error(`未找到 HBuilderX 内置 Node：${nodeBin}`);
-  const enrichedPath = `${path.dirname(nodeBin)}:${process.env.PATH || ''}`;
+  const enrichedPath = `${path.dirname(nodeBin)}${path.delimiter}${process.env.PATH || ''}`;
 
   if (project.mode === 'hbx-vue3') {
     const ctx = path.join(pluginsRoot, 'uniapp-cli-vite');
@@ -1010,9 +993,6 @@ function buildSpawnSpec(
   return { command: nodeBin, args: [entry], cwd: ctx, expectedOutDir: outDir, env };
 }
 
-let cachedMcpRootPaths: string[] = [];
-let cachedMcpRootsUpdatedAt = 0;
-
 function findUniAppRootSync(dir?: string): string | undefined {
   if (!dir || !fs.existsSync(dir)) return undefined;
   let cur = path.resolve(dir);
@@ -1032,37 +1012,16 @@ function findUniAppRootSync(dir?: string): string | undefined {
 
 function getDiscoveredProjects(
   preferredPath?: string,
-  opts?: { remember?: boolean; syncShared?: boolean },
+  opts?: { remember?: boolean },
 ): {
   projects: UniAppProject[];
   activeProject?: UniAppProject;
 } {
   const st = loadState(DATA_DIR);
-  const hostWs = readLatestHostWorkspace(DATA_DIR);
   const candidates = new Set<string>();
 
   const resolvedPreferred = findUniAppRootSync(preferredPath);
   if (resolvedPreferred) candidates.add(resolvedPreferred);
-
-  let hostUniRoot: string | undefined;
-  if (hostWs) {
-    for (const p of hostWs.workspacePaths) {
-      const root = findUniAppRootSync(p);
-      if (root) {
-        if (!hostUniRoot) hostUniRoot = root;
-        candidates.add(root);
-      }
-    }
-  }
-
-  let mcpUniRoot: string | undefined;
-  for (const p of cachedMcpRootPaths) {
-    const root = findUniAppRootSync(p);
-    if (root) {
-      if (!mcpUniRoot) mcpUniRoot = root;
-      candidates.add(root);
-    }
-  }
 
   const stateActive = st.activePath && isUniAppDir(st.activePath) ? path.resolve(st.activePath) : undefined;
   if (stateActive) candidates.add(stateActive);
@@ -1081,26 +1040,12 @@ function getDiscoveredProjects(
   if (resolvedPreferred) {
     activeProject = projects.find((p) => p.rootDir === resolvedPreferred);
     if (activeProject && opts?.remember !== false) {
-      rememberPath(DATA_DIR, activeProject.rootDir, { syncShared: Boolean(opts?.syncShared) });
+      rememberPath(DATA_DIR, activeProject.rootDir);
     }
     return { projects, activeProject };
   }
 
-  const stateTs = stateActive ? st.activeUpdatedAt || 0 : 0;
-  const hostTs = hostUniRoot ? hostWs?.updatedAt || 0 : 0;
-  const mcpTs = mcpUniRoot ? cachedMcpRootsUpdatedAt : 0;
-
-  if (mcpUniRoot && mcpTs > stateTs && mcpTs >= hostTs) {
-    activeProject = projects.find((p) => p.rootDir === mcpUniRoot);
-    if (activeProject && opts?.remember !== false) {
-      rememberPath(DATA_DIR, activeProject.rootDir, { updatedAt: mcpTs });
-    }
-  } else if (hostUniRoot && (!stateActive || hostTs > stateTs)) {
-    activeProject = projects.find((p) => p.rootDir === hostUniRoot);
-    if (activeProject && opts?.remember !== false) {
-      rememberPath(DATA_DIR, activeProject.rootDir, { updatedAt: hostTs });
-    }
-  } else if (stateActive) {
+  if (stateActive) {
     activeProject = projects.find((p) => p.rootDir === stateActive);
   }
 
@@ -1192,10 +1137,10 @@ async function startH5Internal(project: UniAppProject, portOverride?: number): P
   pushLog(`[Wave UniApp] 命令: ${spec.command} ${spec.args.join(' ')}`);
   pushLog('--------------------------------------------------');
 
-  const child = spawn(spec.command, spec.args, {
+  const child = spawnCrossPlatform(spec.command, spec.args, {
     cwd: spec.cwd,
     env: spec.env,
-    detached: true,
+    useProcessGroup: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -1439,10 +1384,10 @@ function runWgtBuild(
           reject(new WgtCancelledError());
           return;
         }
-        const child = spawn(spec.command, spec.args, {
+        const child = spawnCrossPlatform(spec.command, spec.args, {
           cwd: spec.cwd,
           env: spec.env,
-          detached: true,
+          useProcessGroup: true,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         wgtProc = child;
@@ -1521,56 +1466,17 @@ function runWgtBuild(
       if (fs.existsSync(targetPath)) fs.rmSync(targetPath, { force: true });
       partialWgtPath = targetPath;
 
-      const zipBin = findExecutable(['zip'], ['/usr/bin/zip', '/opt/homebrew/bin/zip', '/usr/local/bin/zip']);
-      if (!zipBin) {
-        throw new Error('系统缺少 zip 命令行工具，无法封装 .wgt 资源包。');
-      }
-
       wgtStage = 'zipping';
-      await new Promise<void>((resolve, reject) => {
-        if (wgtCancelRequested) {
-          reject(new WgtCancelledError());
-          return;
+      try {
+        await createZipFromDir(buildDir, targetPath, {
+          shouldCancel: () => wgtCancelRequested,
+        });
+      } catch (err) {
+        if (wgtCancelRequested || (err instanceof Error && err.message === 'ZIP_CANCELLED')) {
+          throw new WgtCancelledError();
         }
-        const zipChild = spawn(zipBin, ['-q', '-r', targetPath, '.'], {
-          cwd: buildDir,
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        wgtProc = zipChild;
-        let zipTimedOut = false;
-        const zipTimer = setTimeout(() => {
-          zipTimedOut = true;
-          pushLog('[Wave UniApp] WGT 压缩超时（超过 2 分钟），正在终止 zip 进程…');
-          killGroup(zipChild, true);
-        }, ZIP_TIMEOUT_MS);
-        zipTimer.unref();
-
-        let errBuf = '';
-        zipChild.stderr?.on('data', (d: Buffer) => {
-          errBuf += d.toString('utf8');
-        });
-        zipChild.on('error', (err) => {
-          clearTimeout(zipTimer);
-          if (wgtProc === zipChild) wgtProc = undefined;
-          if (zipTimedOut) reject(new Error('WGT 压缩超时（超过 2 分钟），已终止 zip 进程。'));
-          else reject(wgtCancelRequested ? new WgtCancelledError() : err);
-        });
-        zipChild.on('exit', (code) => {
-          clearTimeout(zipTimer);
-          if (wgtProc === zipChild) wgtProc = undefined;
-          if (zipTimedOut) {
-            reject(new Error('WGT 压缩超时（超过 2 分钟），已终止 zip 进程。'));
-            return;
-          }
-          if (wgtCancelRequested) {
-            reject(new WgtCancelledError());
-            return;
-          }
-          if (code === 0) resolve();
-          else reject(new Error(`zip 封装失败 (code=${code ?? 'unknown'}): ${errBuf.trim() || '未知错误'}`));
-        });
-      });
+        throw new Error(`WGT 封装失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
 
       if (wgtCancelRequested) throw new WgtCancelledError();
 
@@ -1718,10 +1624,10 @@ async function runMpWeixinBuild(project: UniAppProject): Promise<string> {
     }
 
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(spec.command, spec.args, {
+      const child = spawnCrossPlatform(spec.command, spec.args, {
         cwd: spec.cwd,
         env: spec.env,
-        detached: true,
+        useProcessGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       mpWeixinProc = child;
@@ -1789,13 +1695,22 @@ async function openWechatDevTools(outDir: string): Promise<void> {
   if (!fs.existsSync(resolved)) {
     throw new Error(`找不到微信小程序产物目录：${resolved}`);
   }
-  if (!fs.existsSync(WECHAT_DEVTOOLS_CLI)) {
-    throw new Error('未检测到本机微信开发者工具 CLI，请使用「Finder 定位」手动导入产物目录。');
+  const wechatCli = findWechatDevToolsCli();
+  if (!wechatCli) {
+    throw new Error('未检测到本机微信开发者工具 CLI，请使用「定位目录」手动导入产物目录。');
   }
   try {
-    await execFileAsync(WECHAT_DEVTOOLS_CLI, ['open', '--project', resolved], {
-      timeout: 15000,
-    });
+    if (process.platform === 'win32' && /\.(bat|cmd)$/i.test(wechatCli)) {
+      await execFileAsync('cmd.exe', ['/d', '/s', '/c', wechatCli, 'open', '--project', resolved], {
+        timeout: 15000,
+        windowsHide: true,
+      });
+    } else {
+      await execFileAsync(wechatCli, ['open', '--project', resolved], {
+        timeout: 15000,
+        windowsHide: true,
+      });
+    }
     pushLog(`[Wave UniApp] 已通过微信开发者工具打开：${resolved}`);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -1809,7 +1724,7 @@ function buildEnvHealth(
   cfg: UniAppSettings,
 ): EnvHealthReport {
   const pluginsRoot = cfg.hbxPluginsPath.trim();
-  const nodeBinPath = path.join(pluginsRoot, 'node', 'node');
+  const nodeBinPath = getHbxNodeBinPath(pluginsRoot);
   const uniappCliPath = path.join(pluginsRoot, 'uniapp-cli', 'bin', 'uniapp-cli.js');
   const uniappCliVitePath = path.join(
     pluginsRoot,
@@ -1824,7 +1739,7 @@ function buildEnvHealth(
   const hasNodeBin = fs.existsSync(nodeBinPath);
   const hasUniappCli = fs.existsSync(uniappCliPath);
   const hasUniappCliVite = fs.existsSync(uniappCliVitePath);
-  const zipPath = findExecutable(['zip'], ['/usr/bin/zip', '/opt/homebrew/bin/zip', '/usr/local/bin/zip']);
+  const zipPath = '内置 ZIP 引擎';
   const hasPendingBackup = fs.existsSync(getBackupFilePath(DATA_DIR));
 
   const issues: EnvHealthIssue[] = [];
@@ -1861,13 +1776,6 @@ function buildEnvHealth(
     });
   }
 
-  if (!zipPath) {
-    issues.push({
-      code: 'missing_zip',
-      severity: 'error',
-      message: '系统缺少 zip 命令行工具，无法封装 .wgt 资源包',
-    });
-  }
   if (liveConflicts.length > 0) {
     issues.push({
       code: 'git_conflict',
@@ -1891,7 +1799,7 @@ function buildEnvHealth(
       nodeBin: { ok: hasNodeBin, path: nodeBinPath },
       uniappCli: { ok: hasUniappCli, path: uniappCliPath },
       uniappCliVite: { ok: hasUniappCliVite, path: uniappCliVitePath },
-      zipTool: { ok: Boolean(zipPath), path: zipPath },
+      zipTool: { ok: true, path: zipPath },
       gitConflicts: { ok: liveConflicts.length === 0, count: liveConflicts.length },
       pendingBackup: { ok: !hasPendingBackup },
     },
@@ -1939,41 +1847,19 @@ async function createAntigravityConversation(promptText: string, title?: string)
   return data.conversation?.id || '';
 }
 
-async function refreshMcpRootsIfSupported(): Promise<void> {
-  try {
-    const caps = server.server.getClientCapabilities();
-    if (!caps?.roots) return;
-    const res = await Promise.race([
-      server.server.listRoots(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
-    ]);
-    if (!res || !Array.isArray(res.roots)) return;
-    const nextPaths = res.roots
-      .map((r) => fileUriToLocalPath(r.uri))
-      .filter((p): p is string => Boolean(p));
-    const prevKey = cachedMcpRootPaths.join('|');
-    const nextKey = nextPaths.join('|');
-    if (nextKey !== prevKey) {
-      cachedMcpRootPaths = nextPaths;
-      if (nextPaths.length > 0) {
-        cachedMcpRootsUpdatedAt = Date.now();
-      }
-    }
-  } catch {
-    // ignore
-  }
-}
-
 async function buildSnapshot(
   preferredPath?: string,
-  opts?: { remember?: boolean; syncShared?: boolean; initialTab?: PanelTabMode; runnerPath?: string },
+  opts?: { remember?: boolean; initialTab?: PanelTabMode; runnerPath?: string },
 ) {
-  if (!preferredPath && !opts?.runnerPath) {
-    await refreshMcpRootsIfSupported();
-  }
   const { projects, activeProject } = getDiscoveredProjects(preferredPath, opts);
-  const runnerPreferred = opts?.runnerPath || preferredPath;
-  const runner = buildRunnerPanelState(runnerPreferred, { remember: opts?.remember });
+  const runnerPreferred =
+    opts?.runnerPath ||
+    (preferredPath && (opts?.initialTab === 'runner' || !findUniAppRootSync(preferredPath))
+      ? preferredPath
+      : undefined);
+  const runner = buildRunnerPanelState(runnerPreferred, {
+    remember: Boolean(runnerPreferred) && opts?.remember !== false,
+  });
   let initialTab: PanelTabMode | undefined = opts?.initialTab;
   if (!initialTab && preferredPath && !findUniAppRootSync(preferredPath) && findRunnableNodeRootSync(preferredPath)) {
     initialTab = 'runner';
@@ -2057,7 +1943,7 @@ async function buildSnapshot(
       lastError: mpWeixinLastError || null,
       lastOutDir: scopedMpOutDir,
       lastBuiltAt: scopedMpOutDir ? mpWeixinLastBuiltAt || null : null,
-      devtoolsInstalled: fs.existsSync(WECHAT_DEVTOOLS_CLI),
+      devtoolsInstalled: Boolean(findWechatDevToolsCli()),
     },
     diagnostics,
     hostBridge: {
@@ -2151,10 +2037,6 @@ const server = new McpServer(
   { capabilities: { resources: {}, tools: {} } },
 );
 
-server.server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
-  await refreshMcpRootsIfSupported();
-});
-
 server.registerResource(
   'Wave UniApp UI',
   APP_URI,
@@ -2196,11 +2078,9 @@ server.registerTool(
     _meta: PANE_META,
   },
   async ({ projectPath, initialTab, startDev, devScript }) => {
-    const hasExplicit = Boolean(projectPath && projectPath.trim());
     const targetTab: PanelTabMode | undefined = startDev ? 'runner' : initialTab;
     const snap = await buildSnapshot(projectPath, {
       remember: true,
-      syncShared: hasExplicit,
       initialTab: targetTab,
     });
     let devNotice = '';
@@ -2411,19 +2291,6 @@ server.registerTool(
   },
 );
 
-server.registerTool(
-  'app_get_active_project',
-  { title: 'Get active linked uni-app project', inputSchema: {}, _meta: APP_ONLY_META },
-  async () => {
-    await refreshMcpRootsIfSupported();
-    const { activeProject } = getDiscoveredProjects(undefined, { remember: false });
-    return {
-      content: [{ type: 'text', text: activeProject?.rootDir || '' }],
-      structuredContent: { activeRoot: activeProject?.rootDir || null },
-    };
-  },
-);
-
 server.registerTool('app_poll_runtime', { title: 'Poll runtime state', inputSchema: {}, _meta: APP_ONLY_META }, async () => {
   const runtime = buildRuntimePollSnapshot();
   return { content: [{ type: 'text', text: 'ok' }], structuredContent: runtime };
@@ -2442,20 +2309,20 @@ server.registerTool(
     lastDiagnostics = [];
     wgtLastError = undefined;
     wgtLastCancelled = false;
-    rememberPath(DATA_DIR, resolved, { syncShared: true });
+    rememberPath(DATA_DIR, resolved);
     const snap = await buildSnapshot(resolved, { remember: false });
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: snap };
   },
 );
 
 server.registerTool('app_pick_project', { title: 'Pick project', inputSchema: {}, _meta: APP_ONLY_META }, async () => {
-  const picked = await pickMacFolder('请选择 uni-app 项目根目录');
+  const picked = await pickFolder('请选择 uni-app 项目根目录');
   if (picked) {
     if (!isUniAppDir(picked)) return { isError: true, content: [{ type: 'text', text: `所选目录不是 uni-app 工程：${picked}` }] };
     lastDiagnostics = [];
     wgtLastError = undefined;
     wgtLastCancelled = false;
-    rememberPath(DATA_DIR, picked, { syncShared: true });
+    rememberPath(DATA_DIR, picked);
   }
   const snap = await buildSnapshot(picked, { remember: false });
   return { content: [{ type: 'text', text: picked || 'cancelled' }], structuredContent: snap };
@@ -2735,9 +2602,6 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ projectPath }) => {
-    if (!projectPath) {
-      await refreshMcpRootsIfSupported();
-    }
     const runner = buildRunnerPanelState(projectPath, { remember: false });
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { runner } };
   },
@@ -2769,7 +2633,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async () => {
-    const picked = await pickMacFolder('请选择包含 package.json 的项目目录（不限 Git / uni-app）');
+    const picked = await pickFolder('请选择包含 package.json 的项目目录（不限 Git / uni-app）');
     if (picked) {
       const resolved = path.resolve(picked);
       if (!isRunnableNodeDir(resolved)) {

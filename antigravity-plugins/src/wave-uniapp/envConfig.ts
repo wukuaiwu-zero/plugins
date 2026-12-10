@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
-import { atomicWriteFileSync } from '../shared/workspace';
+import { atomicWriteFileSync, cleanChildEnv } from '../shared/workspace';
 import type { BuildEnvProfile, EnvProfileSettings, ProjectEnvStatus } from './types';
 
 export type { BuildEnvProfile, EnvProfileSettings, ProjectEnvStatus };
@@ -97,7 +97,8 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd,
     maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, LC_ALL: 'C' },
+    env: cleanChildEnv({ ...process.env, LC_ALL: 'C' }),
+    windowsHide: true,
   });
   return stdout.trim();
 }
@@ -376,7 +377,8 @@ export function restoreConfigSyncOnExit(dataDir: string, restoreBranch = true): 
           cwd: rec.projectDir,
           stdio: 'ignore',
           timeout: 10000,
-          env: { ...process.env, LC_ALL: 'C' },
+          env: cleanChildEnv({ ...process.env, LC_ALL: 'C' }),
+          windowsHide: true,
         });
         branchOk = true;
       } catch {

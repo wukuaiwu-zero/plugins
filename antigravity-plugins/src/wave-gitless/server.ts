@@ -2,7 +2,6 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { RootsListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   getDataDir,
@@ -10,15 +9,13 @@ import {
   saveState,
   atomicWriteFileSync,
   rememberPath,
-  readLatestHostWorkspace,
-  fileUriToLocalPath,
   discoverCandidateFolders,
-  pickMacFolder,
+  pickFolder,
   openExternalUrl,
   copyTextToSystemClipboard,
   parseArgValue,
 } from '../shared/workspace';
-import { generateCommitMessage } from './aiCommit';
+import { generateCommitMessage, prepareCommitPrompt } from './aiCommit';
 import {
   CONFLICT_CODES,
   PROTECTED_BRANCHES,
@@ -406,9 +403,6 @@ function parseRefBadges(refsRaw: string): { refs: RefBadge[]; isHead: boolean } 
   return { refs: badges, isHead };
 }
 
-let cachedMcpRootPaths: string[] = [];
-let cachedMcpRootsUpdatedAt = 0;
-
 function findGitRootSync(dir?: string): string | undefined {
   if (!dir || !fs.existsSync(dir)) return undefined;
   let cur = path.resolve(dir);
@@ -428,34 +422,13 @@ function findGitRootSync(dir?: string): string | undefined {
 
 function getDiscoveredRepos(
   preferredPath?: string,
-  opts?: { remember?: boolean; syncShared?: boolean },
+  opts?: { remember?: boolean },
 ): { repos: string[]; activeRepo?: string } {
   const st = loadState(DATA_DIR);
-  const hostWs = readLatestHostWorkspace(DATA_DIR);
   const set = new Set<string>();
 
   const resolvedPreferred = findGitRootSync(preferredPath);
   if (resolvedPreferred) set.add(resolvedPreferred);
-
-  let hostGitRoot: string | undefined;
-  if (hostWs) {
-    for (const p of hostWs.workspacePaths) {
-      const root = findGitRootSync(p);
-      if (root) {
-        if (!hostGitRoot) hostGitRoot = root;
-        set.add(root);
-      }
-    }
-  }
-
-  let mcpGitRoot: string | undefined;
-  for (const p of cachedMcpRootPaths) {
-    const root = findGitRootSync(p);
-    if (root) {
-      if (!mcpGitRoot) mcpGitRoot = root;
-      set.add(root);
-    }
-  }
 
   const stateActive = st.activePath && isGitRepoDir(st.activePath) ? path.resolve(st.activePath) : undefined;
   if (stateActive) set.add(stateActive);
@@ -470,29 +443,15 @@ function getDiscoveredRepos(
   if (resolvedPreferred) {
     activeRepo = resolvedPreferred;
     if (opts?.remember !== false) {
-      rememberPath(DATA_DIR, activeRepo, { syncShared: Boolean(opts?.syncShared) });
+      rememberPath(DATA_DIR, activeRepo);
     }
     return { repos, activeRepo };
   }
 
-  const stateTs = stateActive ? st.activeUpdatedAt || 0 : 0;
-  const hostTs = hostGitRoot ? hostWs?.updatedAt || 0 : 0;
-  const mcpTs = mcpGitRoot ? cachedMcpRootsUpdatedAt : 0;
-
-  if (mcpGitRoot && mcpTs > stateTs && mcpTs >= hostTs) {
-    activeRepo = mcpGitRoot;
-    if (opts?.remember !== false) {
-      rememberPath(DATA_DIR, activeRepo, { updatedAt: mcpTs });
-    }
-  } else if (hostGitRoot && (!stateActive || hostTs > stateTs)) {
-    activeRepo = hostGitRoot;
-    if (opts?.remember !== false) {
-      rememberPath(DATA_DIR, activeRepo, { updatedAt: hostTs });
-    }
-  } else if (stateActive) {
+  if (stateActive) {
     activeRepo = stateActive;
   } else {
-    activeRepo = mcpGitRoot || hostGitRoot || repos[0];
+    activeRepo = repos[0];
     if (activeRepo && opts?.remember !== false) {
       rememberPath(DATA_DIR, activeRepo);
     }
@@ -1551,42 +1510,15 @@ async function getFileConflicts(repoRoot: string, relPath: string) {
   };
 }
 
-async function refreshMcpRootsIfSupported(): Promise<void> {
-  try {
-    const caps = server.server.getClientCapabilities();
-    if (!caps?.roots) return;
-    const res = await Promise.race([
-      server.server.listRoots(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
-    ]);
-    if (!res || !Array.isArray(res.roots)) return;
-    const nextPaths = res.roots
-      .map((r) => fileUriToLocalPath(r.uri))
-      .filter((p): p is string => Boolean(p));
-    const prevKey = cachedMcpRootPaths.join('|');
-    const nextKey = nextPaths.join('|');
-    if (nextKey !== prevKey) {
-      cachedMcpRootPaths = nextPaths;
-      if (nextPaths.length > 0) {
-        cachedMcpRootsUpdatedAt = Date.now();
-      }
-    }
-  } catch {
-    // Client does not support roots/list or request timed out
-  }
-}
-
 async function buildInitialSnapshot(
   preferredPath?: string,
   initialFile?: string,
-  opts?: { remember?: boolean; syncShared?: boolean },
+  opts?: { remember?: boolean },
 ) {
   let targetDir = preferredPath;
   if (targetDir && fs.existsSync(targetDir)) {
     const root = findGitRootSync(targetDir) || (await resolveGitRoot(targetDir));
     if (root) targetDir = root;
-  } else if (!targetDir) {
-    await refreshMcpRootsIfSupported();
   }
   const { repos, activeRepo } = getDiscoveredRepos(targetDir, opts);
   const { bypassProxy } = getGitPrefs();
@@ -1601,10 +1533,6 @@ const server = new McpServer(
   { name: 'wave-gitless', version: '1.0.0' },
   { capabilities: { resources: {}, tools: {} } },
 );
-
-server.server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
-  await refreshMcpRootsIfSupported();
-});
 
 server.registerResource(
   'Wave GitLess 面板',
@@ -1643,10 +1571,8 @@ server.registerTool(
     _meta: PANE_META,
   },
   async ({ repoPath, initialFile }) => {
-    const hasExplicitRepo = Boolean(repoPath && repoPath.trim());
     const snap = await buildInitialSnapshot(repoPath, initialFile, {
       remember: true,
-      syncShared: hasExplicitRepo,
     });
     const summary = snap.overview
       ? `已打开 Wave GitLess：${snap.overview.repoName}（当前分支 ${snap.overview.branch}，共 ${snap.overview.changes.length} 处改动）`
@@ -1662,36 +1588,23 @@ server.registerTool(
     inputSchema: {
       repoPath: z.string().optional(),
       persist: z.boolean().optional(),
-      followActive: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, persist, followActive }) => {
-    const target = followActive ? undefined : repoPath;
-    const snap = await buildInitialSnapshot(target, undefined, {
+  async ({ repoPath, persist }) => {
+    const snap = await buildInitialSnapshot(repoPath, undefined, {
       remember: Boolean(persist),
-      syncShared: Boolean(persist),
     });
     return { content: [{ type: 'text', text: '完成' }], structuredContent: snap };
   },
 );
 
-server.registerTool(
-  'app_get_active_repo',
-  { title: '检查当前联动激活仓库（零 Git 开销）', inputSchema: {}, _meta: APP_ONLY_META },
-  async () => {
-    await refreshMcpRootsIfSupported();
-    const { repos, activeRepo } = getDiscoveredRepos(undefined, { remember: false });
-    return { content: [{ type: 'text', text: activeRepo || '' }], structuredContent: { activeRepo: activeRepo || null, repos } };
-  },
-);
-
 server.registerTool('app_pick_repo', { title: '选择仓库目录', inputSchema: {}, _meta: APP_ONLY_META }, async () => {
-  const picked = await pickMacFolder('请选择本地代码仓库目录');
+  const picked = await pickFolder('请选择本地代码仓库目录');
   if (picked) {
     const root = findGitRootSync(picked) || (await resolveGitRoot(picked));
     if (!root) return { isError: true, content: [{ type: 'text', text: `所选目录不是有效的代码仓库：${picked}` }] };
-    rememberPath(DATA_DIR, root, { syncShared: true });
+    rememberPath(DATA_DIR, root);
     const snap = await buildInitialSnapshot(root, undefined, { remember: false });
     return { content: [{ type: 'text', text: root }], structuredContent: snap };
   }
@@ -2515,6 +2428,33 @@ server.registerTool(
     try {
       await copyTextToSystemClipboard(text);
       return { content: [{ type: 'text', text: 'copied' }], structuredContent: { ok: true } };
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: formatErrorMessage(err) }] };
+    }
+  },
+);
+
+server.registerTool(
+  'app_build_commit_prompt',
+  {
+    title: '构建 AI 提交说明 Prompt（供宿主模型调用）',
+    inputSchema: {
+      repoPath: z.string(),
+      scope: z.enum(['auto', 'staged', 'all']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, scope }) => {
+    try {
+      const resolvedRoot = (await resolveGitRoot(repoPath)) || path.resolve(repoPath);
+      const prepared = await prepareCommitPrompt(resolvedRoot, {
+        scope,
+        defaultBypassProxy: getGitPrefs().bypassProxy,
+      });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: prepared as unknown as Record<string, unknown>,
+      };
     } catch (err) {
       return { isError: true, content: [{ type: 'text', text: formatErrorMessage(err) }] };
     }

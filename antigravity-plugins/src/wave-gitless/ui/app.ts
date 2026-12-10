@@ -1,9 +1,8 @@
 import {
-  App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
+  createHostBridge,
+} from '../../shared/hostBridge';
 import { computeCommitGraph, renderCommitGraphSvg } from './graph';
 import { renderParsedDiff } from './diffView';
 
@@ -497,7 +496,7 @@ let silentRefreshInFlight = false;
 let aiCommitMsgGenerating = false;
 let confirmModalHandler: (() => Promise<void> | void) | null = null;
 
-const app = new App({ name: 'Wave GitLess', version: '1.0.0' }, {});
+const host = createHostBridge({ name: 'Wave GitLess', version: '1.0.0' });
 
 function inferThemeFromColor(raw?: string): 'light' | 'dark' | undefined {
   if (!raw) return undefined;
@@ -748,28 +747,47 @@ function updatePinnedBlame(info: typeof pinnedContext) {
   btnPinnedAi.classList.toggle('hidden', !(hasSha && canSendMessage));
 }
 
-async function openFileInHost(relPath: string) {
+function joinRepoPath(root: string, relPath: string): string {
+  const isWinRoot = /^[A-Za-z]:[\\/]/.test(root) || root.includes('\\');
+  if (isWinRoot) {
+    const cleanRoot = root.replace(/[\\/]+$/, '');
+    const cleanRel = relPath.replace(/^[\\/]+/, '').replace(/\//g, '\\');
+    return `${cleanRoot}\\${cleanRel}`;
+  }
+  return `${root.replace(/\/+$/, '')}/${relPath.replace(/^\/+/, '')}`;
+}
+
+async function openFileInHost(relPath: string, line?: number) {
   const root = state.overview?.repoRoot;
   if (!root) return;
-  const fullPath = `${root}/${relPath}`.replace(/\/+/g, '/');
-  const encodedPath = fullPath.split('/').map(encodeURIComponent).join('/');
+  const fullPath = joinRepoPath(root, relPath);
+  const res = await host.openFile(fullPath, line);
+  if (!res.ok) {
+    showToast(res.message || '当前视图不支持打开宿主文件标签页');
+  }
+}
+
+async function sendToHostChat(text: string, defaultSuccessMsg: string) {
   try {
-    const res = await app.request(
-      {
-        method: 'com.google.antigravity/toggle-aux-pane',
-        params: { tabType: 'fileView', uri: `file://${encodedPath}` },
-      } as never,
-      z.object({ isError: z.boolean().optional() }).passthrough(),
-    );
-    if (res?.isError) showToast('当前全屏视图不支持分栏打开源码（在对话右侧面板中可直接打开）');
+    const res = await host.sendMessage(text);
+    if (res.ok) {
+      showToast(res.feedback || defaultSuccessMsg);
+      return;
+    }
   } catch {
-    showToast('当前视图不支持打开宿主文件标签页');
+    // Fall through to clipboard fallback
+  }
+  try {
+    await callServerRaw('app_copy_text', { text }, { silentError: true });
+    showToast('已复制提示词到剪贴板，可直接粘贴到 AI 对话');
+  } catch {
+    showToast('发送到 AI 对话失败', true);
   }
 }
 
 async function callServerRaw(name: string, args: Record<string, unknown>, opts?: { silentError?: boolean }) {
   try {
-    const res = await app.callServerTool({ name, arguments: args });
+    const res = await host.callServerTool(name, args);
     if (res.isError) {
       const msg =
         res.content?.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text || '仓库操作失败';
@@ -1124,75 +1142,22 @@ function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
   if (snap.notice && !opts?.silent) showToast(snap.notice, Boolean(snap.partialError));
 }
 
-let activeRepoSyncInFlight = false;
-let activeRepoSyncTimer: number | null = null;
-
-function applySyncedSnapshot(snap: InitialSnapshot, opts?: { silentIfSame?: boolean; notifySwitch?: boolean }) {
-  const prevRoot = state.overview?.repoRoot;
-  const nextRoot = snap.overview?.repoRoot;
-  if (nextRoot && prevRoot && nextRoot !== prevRoot) {
-    resetRepoSelections();
-    renderOverview(snap);
-    switchTab(activeTab);
-    if (opts?.notifySwitch && snap.overview?.repoName) {
-      showToast(`已联动切换到项目：${snap.overview.repoName}`);
-    }
-    return;
-  }
-  if (!prevRoot && nextRoot) {
-    renderOverview(snap);
-    switchTab(activeTab);
-    return;
-  }
-  renderOverview(snap, { silent: Boolean(opts?.silentIfSame) });
-}
-
 async function silentRefreshOverview() {
-  if (silentRefreshInFlight) return;
+  if (silentRefreshInFlight || !state.overview) return;
   const now = Date.now();
   if (now - lastSilentRefreshAt < 800) return;
   lastSilentRefreshAt = now;
   silentRefreshInFlight = true;
+  const targetRepo = state.overview.repoRoot;
   const reqId = repoSwitchReqSeq;
   try {
-    const res = await callServerRaw('app_get_overview', { followActive: true }, { silentError: true });
+    const res = await callServerRaw('app_get_overview', { repoPath: targetRepo }, { silentError: true });
     if (reqId !== repoSwitchReqSeq) return;
     if (res && !res.__error && res.overview) {
-      const snap = res as unknown as InitialSnapshot;
-      applySyncedSnapshot(snap, { silentIfSame: true, notifySwitch: true });
+      renderOverview(res as unknown as InitialSnapshot, { silent: true });
     }
   } finally {
     silentRefreshInFlight = false;
-  }
-}
-
-async function pollActiveRepoOnce() {
-  if (document.visibilityState !== 'visible' || silentRefreshInFlight || activeRepoSyncInFlight) return;
-  activeRepoSyncInFlight = true;
-  const reqId = repoSwitchReqSeq;
-  try {
-    const res = await callServerRaw('app_get_active_repo', {}, { silentError: true });
-    if (reqId !== repoSwitchReqSeq || !res || res.__error) return;
-    const nextRepo = typeof res.activeRepo === 'string' ? res.activeRepo : '';
-    const curRepo = state.overview?.repoRoot || '';
-    if (nextRepo && nextRepo !== curRepo) {
-      const ovRes = await callServerRaw('app_get_overview', { repoPath: nextRepo, persist: false }, { silentError: true });
-      if (reqId !== repoSwitchReqSeq || !ovRes || ovRes.__error || !ovRes.overview) return;
-      applySyncedSnapshot(ovRes as unknown as InitialSnapshot, { silentIfSame: false, notifySwitch: true });
-    }
-  } finally {
-    activeRepoSyncInFlight = false;
-  }
-}
-
-function syncActiveRepoTimer() {
-  if (document.visibilityState === 'visible') {
-    if (activeRepoSyncTimer === null) {
-      activeRepoSyncTimer = window.setInterval(() => void pollActiveRepoOnce(), 2500);
-    }
-  } else if (activeRepoSyncTimer !== null) {
-    window.clearInterval(activeRepoSyncTimer);
-    activeRepoSyncTimer = null;
   }
 }
 
@@ -1481,16 +1446,10 @@ function renderConflictResolver(data: ConflictsPayload) {
         const linesDesc = data.blocks
           .map((b) => `冲突 #${b.index + 1}：第 ${b.startLine}–${b.endLine} 行（${b.oursLabel} vs ${b.theirsLabel}）`)
           .join('\n');
-        await app.sendMessage({
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: `请结合仓库 ${root} 的上下文，帮我智能合并文件 \`${data.filePath}\` 中的以下合并冲突：\n${linesDesc}\n请分析双方意图并直接给出合并方案或修改该文件。`,
-            },
-          ],
-        });
-        showToast('已将冲突文件及行号发送给 AI 智能合并');
+        await sendToHostChat(
+          `请结合仓库 ${root} 的上下文，帮我智能合并文件 \`${data.filePath}\` 中的以下合并冲突：\n${linesDesc}\n请分析双方意图并直接给出合并方案或修改该文件。`,
+          '已将冲突文件及行号发送给 AI 智能合并',
+        );
       });
       rightBtns.appendChild(btnAiMerge);
     }
@@ -3970,20 +3929,11 @@ btnRefreshEl.addEventListener('click', async () => {
   refsLoadedForRepo = '';
   reflogLoadedForRepo = '';
   dirEntriesCache.clear();
-  const prevRoot = state.overview?.repoRoot;
-  const data = await callServer('app_get_overview', { followActive: true });
+  const data = await callServer('app_get_overview', { repoPath: state.overview?.repoRoot });
   if (data) {
-    const snap = data as unknown as InitialSnapshot;
-    if (snap.overview?.repoRoot && prevRoot && snap.overview.repoRoot !== prevRoot) {
-      resetRepoSelections();
-      renderOverview(snap);
-      switchTab(activeTab);
-      showToast(`已联动切换到项目：${snap.overview.repoName}`);
-    } else {
-      renderOverview(snap);
-      switchTab(activeTab);
-      showToast('仓库状态已刷新');
-    }
+    renderOverview(data as unknown as InitialSnapshot);
+    switchTab(activeTab);
+    showToast('仓库状态已刷新');
   }
 });
 
@@ -4572,16 +4522,10 @@ btnPreCommitAi.addEventListener('click', async () => {
   const summary = lastPreCommitIssues
     .map((i, idx) => `${idx + 1}. [${i.severity}] ${i.title}${i.filePath ? ` (${i.filePath}${i.lineNo ? `:${i.lineNo}` : ''})` : ''}`)
     .join('\n');
-  await app.sendMessage({
-    role: 'user',
-    content: [
-      {
-        type: 'text',
-        text: `我在仓库 ${state.overview.repoRoot} 准备提交代码时，提交前质检发现了以下潜在风险：\n${summary}\n请帮我检查这些文件确认是否需要清理或修改。`,
-      },
-    ],
-  });
-  showToast('已发送质检风险清单到当前对话');
+  await sendToHostChat(
+    `我在仓库 ${state.overview.repoRoot} 准备提交代码时，提交前质检发现了以下潜在风险：\n${summary}\n请帮我检查这些文件确认是否需要清理或修改。`,
+    '已发送质检风险清单到当前对话',
+  );
 });
 
 // Topbar git actions
@@ -4817,16 +4761,10 @@ btnCompareAiReport.addEventListener('click', async () => {
     .join('\n');
   const dirText = d.dirSummary.map((dir) => `${dir.dir}(${dir.fileCount}文件)`).join('、');
 
-  await app.sendMessage({
-    role: 'user',
-    content: [
-      {
-        type: 'text',
-        text: `请基于仓库 ${state.overview.repoRoot} 的双分支对比数据（基准分支 \`${d.baseRef}\` vs 对比分支 \`${d.compareRef}\`），帮我生成一份【中文发版说明 & 回归测试清单】：\n\n概览：共 ${d.totalCommits} 个待合入提交，涉及 ${d.files.length} 个文件（+${d.totalAdditions}/-${d.totalDeletions}），主要改动目录：${dirText || '无'}\n\n待合入提交清单：\n${commitLines || '（无）'}\n\n受影响文件：\n${fileLines || '（无）'}`,
-      },
-    ],
-  });
-  showToast('已发送双分支差异清单，正在生成发版说明…');
+  await sendToHostChat(
+    `请基于仓库 ${state.overview.repoRoot} 的双分支对比数据（基准分支 \`${d.baseRef}\` vs 对比分支 \`${d.compareRef}\`），帮我生成一份【中文发版说明 & 回归测试清单】：\n\n概览：共 ${d.totalCommits} 个待合入提交，涉及 ${d.files.length} 个文件（+${d.totalAdditions}/-${d.totalDeletions}），主要改动目录：${dirText || '无'}\n\n待合入提交清单：\n${commitLines || '（无）'}\n\n受影响文件：\n${fileLines || '（无）'}`,
+    '已发送双分支差异清单，正在生成发版说明…',
+  );
 });
 
 // Confirm modal events
@@ -4871,31 +4809,19 @@ btnPinnedDiff.addEventListener('click', async () => {
 });
 btnPinnedAi.addEventListener('click', async () => {
   if (!pinnedContext?.sha || !state.overview) return;
-  await app.sendMessage({
-    role: 'user',
-    content: [
-      {
-        type: 'text',
-        text: `请结合仓库 ${state.overview.repoRoot} 的提交 ${pinnedContext.sha}（${pinnedContext.author}：${pinnedContext.summary}）${
-          pinnedContext.filePath ? `以及文件 ${pinnedContext.filePath}` : ''
-        }，帮我解释这次改动的意图和潜在风险。`,
-      },
-    ],
-  });
-  showToast('已发送到当前对话');
+  await sendToHostChat(
+    `请结合仓库 ${state.overview.repoRoot} 的提交 ${pinnedContext.sha}（${pinnedContext.author}：${pinnedContext.summary}）${
+      pinnedContext.filePath ? `以及文件 ${pinnedContext.filePath}` : ''
+    }，帮我解释这次改动的意图和潜在风险。`,
+    '已发送到当前对话',
+  );
 });
 btnAiReviewCommit.addEventListener('click', async () => {
   if (!selectedCommit || !state.overview) return;
-  await app.sendMessage({
-    role: 'user',
-    content: [
-      {
-        type: 'text',
-        text: `请帮我审查仓库 ${state.overview.repoRoot} 的提交 ${selectedCommit.sha}（${selectedCommit.subject}），指出潜在问题或优化建议。`,
-      },
-    ],
-  });
-  showToast('已发送代码审查请求到当前对话');
+  await sendToHostChat(
+    `请帮我审查仓库 ${state.overview.repoRoot} 的提交 ${selectedCommit.sha}（${selectedCommit.subject}），指出潜在问题或优化建议。`,
+    '已发送代码审查请求到当前对话',
+  );
 });
 btnAiGenCommitMsg.addEventListener('click', async () => {
   const targetRepo = state.overview?.repoRoot;
@@ -4947,36 +4873,22 @@ btnAiGenCommitMsg.addEventListener('click', async () => {
 btnAiCommit.addEventListener('click', async () => {
   if (!state.overview) return;
   const files = state.overview.changes.map((c) => c.path).slice(0, 20).join('、');
-  await app.sendMessage({
-    role: 'user',
-    content: [
-      {
-        type: 'text',
-        text: `请检查仓库 ${state.overview.repoRoot} 当前未提交的变更（${files}），指出潜在问题、遗漏或冲突风险。`,
-      },
-    ],
-  });
-  showToast('已发送改动审查请求到当前对话');
+  await sendToHostChat(
+    `请检查仓库 ${state.overview.repoRoot} 当前未提交的变更（${files}），指出潜在问题、遗漏或冲突风险。`,
+    '已发送改动审查请求到当前对话',
+  );
 });
 
-// Window focus & visibility silent refresh + lightweight active-project sync
+// Window focus & visibility silent refresh
 window.addEventListener('focus', () => void silentRefreshOverview());
 document.addEventListener('visibilitychange', () => {
-  syncActiveRepoTimer();
   if (document.visibilityState === 'visible') {
     void silentRefreshOverview();
   }
 });
-window.addEventListener('pagehide', () => {
-  if (activeRepoSyncTimer !== null) {
-    window.clearInterval(activeRepoSyncTimer);
-    activeRepoSyncTimer = null;
-  }
-});
-syncActiveRepoTimer();
 
 // 必须在 connect() 之前注册通知回调
-app.ontoolresult = (result) => {
+host.setOnToolResult((result) => {
   if (result.structuredContent) {
     const snap = result.structuredContent as unknown as InitialSnapshot;
     renderOverview(snap);
@@ -4987,9 +4899,9 @@ app.ontoolresult = (result) => {
       switchTab(activeTab);
     }
   }
-};
+});
 
-app.onhostcontextchanged = (ctx) => {
+host.setOnHostContextChanged((ctx) => {
   if (
     ctx.theme ||
     ctx.styles?.variables?.['--color-background-primary'] ||
@@ -4998,11 +4910,11 @@ app.onhostcontextchanged = (ctx) => {
     syncTheme(ctx.theme, ctx.styles?.variables);
   }
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+});
 
 async function init() {
-  await app.connect();
-  const ctx = app.getHostContext();
+  await host.connect();
+  const ctx = host.getHostContext();
   if (
     ctx?.theme ||
     ctx?.styles?.variables?.['--color-background-primary'] ||
@@ -5011,7 +4923,7 @@ async function init() {
     syncTheme(ctx?.theme, ctx?.styles?.variables);
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  canSendMessage = Boolean(app.getHostCapabilities()?.message);
+  canSendMessage = host.canSendMessage();
   btnCompareAiReport.classList.toggle('hidden', !canSendMessage);
   btnPreCommitAi.classList.toggle('hidden', !canSendMessage);
   if (state.overview) {
@@ -5024,7 +4936,7 @@ async function init() {
   }
 
   if (!state.overview) {
-    const data = await callServer('app_get_overview', { followActive: true });
+    const data = await callServer('app_get_overview', {});
     if (data) {
       renderOverview(data as unknown as InitialSnapshot);
       switchTab('graph');

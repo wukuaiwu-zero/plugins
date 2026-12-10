@@ -12,6 +12,7 @@ export interface RunnerPanelDeps {
   sendAiFix: (title: string, promptText: string) => Promise<void>;
   getAiButtonMeta: () => { label: string; title: string };
   onRunningCountChanged: (count: number) => void;
+  onStateChange?: (state: RunnerPanelState) => void;
 }
 
 export interface RunnerPanelController {
@@ -121,6 +122,8 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
   let runnerState: RunnerPanelState | null = null;
   let isTabActive = false;
   let busy = false;
+  let reqSeq = 0;
+  let appliedReqSeq = 0;
   let pollTimer: number | null = null;
   let pollIntervalMs = 0;
   let clockTimer: number | null = null;
@@ -190,6 +193,7 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
   }
 
   async function callRunner(name: string, args: Record<string, unknown>): Promise<RunnerPanelState | null> {
+    const seq = ++reqSeq;
     try {
       const res = await deps.callServerTool(name, args);
       if (res.isError) {
@@ -200,7 +204,8 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
         return null;
       }
       const next = res.structuredContent?.runner as RunnerPanelState | undefined;
-      if (next) {
+      if (next && seq >= appliedReqSeq) {
+        appliedReqSeq = seq;
         render(next);
         return next;
       }
@@ -412,12 +417,14 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
     if (pollInFlight || document.hidden || !isTabActive) return;
     const root = runnerState?.activeProjectRoot;
     if (!root) return;
+    const seqAtStart = reqSeq;
     pollInFlight = true;
     void deps
       .callServerTool('app_runner_state', { projectPath: root })
       .then((res) => {
+        if (seqAtStart !== reqSeq) return;
         const next = res.structuredContent?.runner as RunnerPanelState | undefined;
-        if (next && next.activeProjectRoot === runnerState?.activeProjectRoot) {
+        if (next && next.activeProjectRoot === root && next.activeProjectRoot === runnerState?.activeProjectRoot) {
           render(next);
         }
       })
@@ -458,6 +465,7 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
 
   function render(state: RunnerPanelState): void {
     runnerState = state;
+    deps.onStateChange?.(state);
     deps.onRunningCountChanged(state.runningCount);
 
     // 1. Project selector
@@ -483,6 +491,13 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
           projectSelect.appendChild(opt);
         }
       }
+    }
+    if (
+      state.activeProjectRoot &&
+      document.activeElement !== projectSelect &&
+      projectSelect.value !== state.activeProjectRoot
+    ) {
+      projectSelect.value = state.activeProjectRoot;
     }
 
     const dev = state.dev;
@@ -813,7 +828,8 @@ export function initRunnerPanel(deps: RunnerPanelDeps): RunnerPanelController {
   return {
     render,
     refresh: async (projectPath?: string) => {
-      await callRunner('app_runner_state', projectPath ? { projectPath } : {});
+      const target = projectPath || runnerState?.activeProjectRoot || undefined;
+      await callRunner('app_runner_state', target ? { projectPath: target } : {});
     },
     setTabActive: (active: boolean) => {
       isTabActive = active;
