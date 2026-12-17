@@ -1024,6 +1024,9 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
       }
     }
 
+    const section = document.createElement('div');
+    section.className = 'diff-file-section';
+
     const hdr = document.createElement('div');
     hdr.className = 'diff-file-hdr';
 
@@ -1061,22 +1064,22 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
     navCounter.className = 'idea-nav-count mono';
     const btnPrev = document.createElement('button');
     btnPrev.className = 'idea-nav-btn';
-    btnPrev.title = '上一处代码块变更';
+    btnPrev.title = '上一处改动';
     btnPrev.textContent = '↑';
     const btnNext = document.createElement('button');
     btnNext.className = 'idea-nav-btn';
-    btnNext.title = '下一处代码块变更';
+    btnNext.title = '下一处改动';
     btnNext.textContent = '↓';
     navWrap.append(navCounter, btnPrev, btnNext);
     hdr.appendChild(navWrap);
 
-    frag.appendChild(hdr);
+    section.appendChild(hdr);
 
     for (const meta of file.metaLines) {
       const m = document.createElement('div');
       m.className = 'diff-line diff-meta';
       m.textContent = meta;
-      frag.appendChild(m);
+      section.appendChild(m);
     }
 
     if (effectiveSplit && file.hunks.length > 0) {
@@ -1086,13 +1089,31 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
         '<div class="idea-col-title idea-col-old">修改前（旧版本）</div>' +
         '<div class="idea-col-mid" title="代码块对应关系">⇄</div>' +
         '<div class="idea-col-title idea-col-new">修改后（新版本）</div>';
-      frag.appendChild(colHead);
+      section.appendChild(colHead);
     }
 
     for (const hunk of file.hunks) {
-      frag.appendChild(createHunkHeaderElement(file, hunk, opts));
+      section.appendChild(createHunkHeaderElement(file, hunk, opts));
 
       if (!effectiveSplit) {
+        let curChangeRows: HTMLElement[] = [];
+        const flushUnifiedChangeGroup = () => {
+          if (curChangeRows.length === 0) return;
+          const rows = curChangeRows;
+          curChangeRows = [];
+          const bId = globalBlockCounter;
+          globalBlockCounter += 1;
+          fileChangeBlockCount += 1;
+          fileBlockTargets.push({
+            blockId: bId,
+            anchorEl: rows[0],
+            activate: () => {
+              container.querySelectorAll('.is-active-block').forEach((n) => n.classList.remove('is-active-block'));
+              for (const r of rows) r.classList.add('is-active-block');
+            },
+          });
+        };
+
         for (const l of hunk.lines) {
           const row = document.createElement('div');
           const cls =
@@ -1117,8 +1138,15 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
             renderCodeLineContent(code, l.text, null, '', true);
           }
           row.append(makeLnoCell(l.oldLno), makeLnoCell(l.newLno), code);
-          frag.appendChild(row);
+          section.appendChild(row);
+
+          if (l.type === 'add' || l.type === 'del') {
+            curChangeRows.push(row);
+          } else {
+            flushUnifiedChangeGroup();
+          }
         }
+        flushUnifiedChangeGroup();
       } else {
         const blocks = buildDiffBlocks(hunk.lines, () => {
           const id = globalBlockCounter;
@@ -1310,7 +1338,7 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
         }
 
         hunkRoot.append(leftPane, gutter, rightPane);
-        frag.appendChild(hunkRoot);
+        section.appendChild(hunkRoot);
 
         allHunkInstances.push({
           root: hunkRoot,
@@ -1324,8 +1352,8 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
       }
     }
 
-    // Wire up Prev / Next change block navigation on the file header
-    if (effectiveSplit && fileChangeBlockCount > 0) {
+    // Wire up Prev / Next change block navigation on the sticky file header
+    if (fileChangeBlockCount > 0) {
       navWrap.classList.remove('hidden');
       let curIdx = -1;
       const updateCounter = () => {
@@ -1351,6 +1379,8 @@ export function renderParsedDiff(container: HTMLElement, diffText: string, opts:
         jumpTo(curIdx + 1);
       });
     }
+
+    frag.appendChild(section);
   }
 
   container.appendChild(frag);

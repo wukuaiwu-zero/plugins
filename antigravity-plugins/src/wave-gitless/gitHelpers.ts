@@ -123,7 +123,7 @@ function resolveGitBinary(): string {
   return 'git';
 }
 
-const GIT_BIN = resolveGitBinary();
+export const GIT_BIN = resolveGitBinary();
 
 export function buildGitEnv(bypassProxy: boolean): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = cleanChildEnv({

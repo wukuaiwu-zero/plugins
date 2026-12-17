@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { spawn } from 'child_process';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -18,7 +19,9 @@ import {
 import { generateCommitMessage, prepareCommitPrompt } from './aiCommit';
 import {
   CONFLICT_CODES,
+  GIT_BIN,
   PROTECTED_BRANCHES,
+  buildGitEnv,
   detectPrivateRemote,
   runGit as runGitCore,
   runGitWithInput,
@@ -103,6 +106,30 @@ interface DirEntry {
   status: '' | 'M' | 'A' | 'D' | 'U' | '?' | 'R';
   hasDirty: boolean;
   hasConflict: boolean;
+}
+
+interface ContentSearchMatch {
+  lineNo: number;
+  column: number;
+  preview: string;
+  ranges: Array<[number, number]>;
+}
+
+interface ContentSearchFileGroup {
+  path: string;
+  status: TreeFileEntry['status'];
+  matches: ContentSearchMatch[];
+  totalInFile: number;
+  truncatedInFile: boolean;
+}
+
+interface ContentSearchResult {
+  [key: string]: unknown;
+  query: string;
+  files: ContentSearchFileGroup[];
+  totalFiles: number;
+  totalMatches: number;
+  truncated: boolean;
 }
 
 type MergeState = 'none' | 'merge' | 'cherry-pick' | 'revert' | 'rebase';
@@ -1240,6 +1267,359 @@ async function searchProjectFiles(
   };
 }
 
+function normalizeSearchPathspecs(includeGlob?: string, excludeGlob?: string): string[] {
+  const splitTokens = (raw?: string): string[] => {
+    if (!raw) return [];
+    return raw
+      .split(/[,;]+/)
+      .map((s) => s.trim().replace(/^:+/, '').replace(/\\/g, '/').replace(/^\.\//, ''))
+      .filter((s) => {
+        if (!s) return false;
+        const parts = s.split('/');
+        return !parts.some((p) => p === '..');
+      });
+  };
+
+  const hasGlobMeta = (tok: string): boolean => /[*?[\]]/.test(tok);
+  const includes: string[] = [];
+  for (const tok of splitTokens(includeGlob)) {
+    if (hasGlobMeta(tok)) {
+      const normalized = tok.endsWith('/') ? `${tok}**` : tok;
+      includes.push(`:(glob)${normalized.includes('/') ? normalized : `**/${normalized}`}`);
+    } else {
+      includes.push(tok.replace(/\/+$/, '') || '.');
+    }
+  }
+
+  const excludes: string[] = [];
+  for (const tok of splitTokens(excludeGlob)) {
+    if (hasGlobMeta(tok)) {
+      const normalized = tok.endsWith('/') ? `${tok}**` : tok;
+      excludes.push(`:!(glob)${normalized.includes('/') ? normalized : `**/${normalized}`}`);
+    } else {
+      const clean = tok.replace(/\/+$/, '');
+      if (!clean) continue;
+      if (clean.includes('/')) {
+        excludes.push(`:!(glob)${clean}/**`, `:!(glob)${clean}`);
+      } else {
+        excludes.push(`:!(glob)**/${clean}/**`, `:!(glob)**/${clean}`);
+      }
+    }
+  }
+
+  if (includes.length === 0) {
+    return excludes.length > 0 ? ['.', ...excludes] : ['.'];
+  }
+  return [...includes, ...excludes];
+}
+
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildSearchRegex(
+  query: string,
+  opts: { caseSensitive: boolean; wholeWord: boolean; useRegex: boolean },
+): RegExp {
+  const base = opts.useRegex ? query : escapeRegExpLiteral(query);
+  const pattern = opts.wholeWord
+    ? `(?<![A-Za-z0-9_])(?:${base})(?![A-Za-z0-9_])`
+    : base;
+  const flags = opts.caseSensitive ? 'g' : 'gi';
+  return new RegExp(pattern, flags);
+}
+
+function findLineMatchRanges(
+  line: string,
+  query: string,
+  opts: { caseSensitive: boolean; wholeWord: boolean; useRegex: boolean },
+): Array<[number, number]> {
+  const re = buildSearchRegex(query, opts);
+  const ranges: Array<[number, number]> = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line)) !== null) {
+    const start = m.index;
+    const len = m[0].length;
+    if (len === 0) {
+      re.lastIndex = start + 1;
+      if (re.lastIndex > line.length) break;
+      continue;
+    }
+    ranges.push([start, start + len]);
+    if (ranges.length >= 50) break;
+  }
+  return ranges;
+}
+
+function clipPreviewWithRanges(
+  line: string,
+  ranges: Array<[number, number]>,
+  maxLen = 180,
+): { preview: string; ranges: Array<[number, number]> } {
+  const leadingMatch = line.match(/^[ \t]+/);
+  const leadingLen = leadingMatch ? leadingMatch[0].length : 0;
+  const firstMatchStart = ranges.length > 0 ? ranges[0][0] : leadingLen;
+  const trimLeft = Math.min(leadingLen, firstMatchStart);
+
+  let text = line.slice(trimLeft);
+  let shifted = ranges
+    .map(([s, e]): [number, number] => [s - trimLeft, e - trimLeft])
+    .filter(([s, e]) => e > 0 && s < text.length);
+
+  if (text.length <= maxLen) {
+    return { preview: text, ranges: shifted };
+  }
+
+  const focus = shifted.length > 0 ? shifted[0][0] : 0;
+  const windowStart = focus > 40 ? Math.max(0, focus - 36) : 0;
+  const hasPrefix = windowStart > 0;
+  const available = maxLen - (hasPrefix ? 1 : 0);
+  const windowEnd = Math.min(text.length, windowStart + available - 1);
+  const hasSuffix = windowEnd < text.length;
+
+  const sliceEnd = hasSuffix ? windowEnd : text.length;
+  const snippet = `${hasPrefix ? '…' : ''}${text.slice(windowStart, sliceEnd)}${hasSuffix ? '…' : ''}`;
+  const offset = (hasPrefix ? 1 : 0) - windowStart;
+  const maxBodyEnd = (hasPrefix ? 1 : 0) + (sliceEnd - windowStart);
+
+  const remapped: Array<[number, number]> = [];
+  for (const [s, e] of shifted) {
+    const ns = Math.max(hasPrefix ? 1 : 0, s + offset);
+    const ne = Math.min(maxBodyEnd, e + offset);
+    if (ne > ns) remapped.push([ns, ne]);
+  }
+  return { preview: snippet, ranges: remapped };
+}
+
+async function searchProjectContent(
+  repoRoot: string,
+  opts: {
+    query: string;
+    caseSensitive?: boolean;
+    wholeWord?: boolean;
+    useRegex?: boolean;
+    includeGlob?: string;
+    excludeGlob?: string;
+    maxMatches?: number;
+  },
+): Promise<ContentSearchResult> {
+  const query = opts.query ?? '';
+  if (!query.trim()) {
+    return { query, files: [], totalFiles: 0, totalMatches: 0, truncated: false };
+  }
+
+  const caseSensitive = Boolean(opts.caseSensitive);
+  const wholeWord = Boolean(opts.wholeWord);
+  const useRegex = Boolean(opts.useRegex);
+  const maxMatches = Math.min(Math.max(Math.floor(opts.maxMatches || 300), 1), 1000);
+  const maxFiles = 200;
+  const maxPerFile = 50;
+
+  if (useRegex) {
+    try {
+      buildSearchRegex(query, { caseSensitive, wholeWord, useRegex: true });
+    } catch (err) {
+      throw new Error(`正则表达式语法错误：${formatErrorMessage(err)}`);
+    }
+  }
+
+  const pathspecs = normalizeSearchPathspecs(opts.includeGlob, opts.excludeGlob);
+  const gitArgs = [
+    '-c',
+    'core.quotepath=false',
+    'grep',
+    '-n',
+    '-I',
+    '--untracked',
+    '--null',
+    useRegex ? '-E' : '-F',
+  ];
+  if (!caseSensitive) gitArgs.push('-i');
+  if (wholeWord) gitArgs.push('-w');
+  gitArgs.push(`--max-count=${maxPerFile}`, '-e', query, '--', ...pathspecs);
+
+  const [grepResult, overview] = await Promise.all([
+    new Promise<{ groups: ContentSearchFileGroup[]; totalMatches: number; truncated: boolean }>((resolve, reject) => {
+      const child = spawn(GIT_BIN, gitArgs, {
+        cwd: repoRoot,
+        env: buildGitEnv(false),
+        windowsHide: true,
+      });
+
+      const groupMap = new Map<string, ContentSearchFileGroup>();
+      const orderedGroups: ContentSearchFileGroup[] = [];
+      let totalMatches = 0;
+      let truncated = false;
+      let abortedEarly = false;
+      let stdoutRemainder = '';
+      let stderrText = '';
+      let settled = false;
+
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ groups: orderedGroups, totalMatches, truncated });
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          abortedEarly = true;
+          truncated = true;
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          finishResolve();
+        }
+      }, 15_000);
+
+      const processLine = (rawLine: string) => {
+        if (!rawLine || abortedEarly) return;
+        const firstNull = rawLine.indexOf('\0');
+        if (firstNull < 0) return;
+        const secondNull = rawLine.indexOf('\0', firstNull + 1);
+        if (secondNull < 0) return;
+
+        const filePath = rawLine.slice(0, firstNull);
+        const lineNo = Number(rawLine.slice(firstNull + 1, secondNull));
+        const lineText = rawLine.slice(secondNull + 1);
+        if (!filePath || !Number.isFinite(lineNo) || lineNo <= 0) return;
+
+        let group = groupMap.get(filePath);
+        if (!group) {
+          if (orderedGroups.length >= maxFiles) {
+            truncated = true;
+            abortedEarly = true;
+            try {
+              child.kill();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          group = {
+            path: filePath,
+            status: '',
+            matches: [],
+            totalInFile: 0,
+            truncatedInFile: false,
+          };
+          groupMap.set(filePath, group);
+          orderedGroups.push(group);
+        }
+
+        group.totalInFile += 1;
+        if (group.matches.length >= maxPerFile) {
+          group.truncatedInFile = true;
+          return;
+        }
+
+        if (totalMatches >= maxMatches) {
+          truncated = true;
+          abortedEarly = true;
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        let ranges: Array<[number, number]> = [];
+        try {
+          ranges = findLineMatchRanges(lineText, query, { caseSensitive, wholeWord, useRegex });
+        } catch {
+          ranges = [];
+        }
+        const firstCol = ranges.length > 0 ? ranges[0][0] + 1 : 1;
+        const clipped = clipPreviewWithRanges(lineText, ranges);
+
+        group.matches.push({
+          lineNo,
+          column: firstCol,
+          preview: clipped.preview,
+          ranges: clipped.ranges,
+        });
+        totalMatches += 1;
+        if (group.matches.length >= maxPerFile) {
+          group.truncatedInFile = true;
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        if (abortedEarly) return;
+        stdoutRemainder += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        let nlIdx: number;
+        while ((nlIdx = stdoutRemainder.indexOf('\n')) !== -1) {
+          const rawLine = stdoutRemainder.slice(0, nlIdx).replace(/\r$/, '');
+          stdoutRemainder = stdoutRemainder.slice(nlIdx + 1);
+          processLine(rawLine);
+          if (abortedEarly) {
+            stdoutRemainder = '';
+            break;
+          }
+        }
+      });
+
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        if (stderrText.length < 4000) {
+          stderrText += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        }
+      });
+
+      child.on('error', (err) => {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      });
+
+      child.on('close', (code) => {
+        if (!abortedEarly && stdoutRemainder) {
+          processLine(stdoutRemainder.replace(/\r$/, ''));
+          stdoutRemainder = '';
+        }
+        if (abortedEarly) {
+          finishResolve();
+          return;
+        }
+        if (code === 0) {
+          finishResolve();
+          return;
+        }
+        if (code === 1 && stderrText.trim() === '') {
+          finishResolve();
+          return;
+        }
+        finishReject(new Error(localizeGitError(stderrText.trim() || '全局搜索失败')));
+      });
+    }),
+    getRepoOverview(repoRoot),
+  ]);
+
+  const statusMap = new Map<string, TreeFileEntry['status']>();
+  for (const ch of overview.changes) {
+    statusMap.set(ch.path, statusFromChange(ch));
+  }
+  for (const group of grepResult.groups) {
+    group.status = statusMap.get(group.path) || '';
+  }
+
+  return {
+    query,
+    files: grepResult.groups,
+    totalFiles: grepResult.groups.length,
+    totalMatches: grepResult.totalMatches,
+    truncated: grepResult.truncated,
+  };
+}
+
 async function getCommitDetail(repoRoot: string, sha: string, onlyFile?: string, diffOnly = false) {
   const cleanSha = sanitizeGitRefArg(sha, '提交号');
   if (diffOnly) {
@@ -1389,7 +1769,11 @@ async function getWorkingFileDiff(repoRoot: string, relPath: string, staged: boo
   return { path: relPath, untracked: false, diff, truncated };
 }
 
-async function getFileBlame(repoRoot: string, relPath: string): Promise<{ filePath: string; lines: BlameLine[]; truncated: boolean }> {
+async function getFileBlame(
+  repoRoot: string,
+  relPath: string,
+  focusLine?: number,
+): Promise<{ filePath: string; lines: BlameLine[]; truncated: boolean }> {
   const raw = await runGit(repoRoot, ['blame', '--line-porcelain', '--', relPath]);
   const rawLines = raw.split(/\r?\n/);
   const result: BlameLine[] = [];
@@ -1397,6 +1781,7 @@ async function getFileBlame(repoRoot: string, relPath: string): Promise<{ filePa
 
   let i = 0;
   const maxLines = 1800;
+  const windowStart = focusLine && focusLine > 1400 ? Math.max(1, focusLine - 500) : 1;
   let truncated = false;
 
   while (i < rawLines.length) {
@@ -1435,6 +1820,11 @@ async function getFileBlame(repoRoot: string, relPath: string): Promise<{ filePa
     commitCache.set(sha, { author, timestamp, summary });
     const isUncommitted = /^0+$/.test(sha);
 
+    if (lineNo < windowStart) {
+      truncated = true;
+      continue;
+    }
+
     if (result.length < maxLines) {
       result.push({
         lineNo,
@@ -1453,6 +1843,45 @@ async function getFileBlame(repoRoot: string, relPath: string): Promise<{ filePa
   }
 
   return { filePath: relPath, lines: result, truncated };
+}
+
+function getUntrackedFileLines(
+  repoRoot: string,
+  relPath: string,
+  focusLine?: number,
+): { filePath: string; lines: BlameLine[]; truncated: boolean } | null {
+  try {
+    const absPath = resolveSafeRepoPath(repoRoot, relPath);
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return null;
+    const buf = fs.readFileSync(absPath);
+    if (buf.includes(0)) return null;
+    const text = buf.toString('utf8');
+    const allLines = text.split(/\r?\n/);
+    const maxLines = 1800;
+    const windowStart = focusLine && focusLine > 1400 ? Math.max(1, focusLine - 500) : 1;
+    const startIdx = windowStart - 1;
+    const endIdx = Math.min(allLines.length, startIdx + maxLines);
+    const truncated = startIdx > 0 || endIdx < allLines.length;
+    const sha = '0'.repeat(40);
+    const lines: BlameLine[] = [];
+    for (let idx = startIdx; idx < endIdx; idx += 1) {
+      lines.push({
+        lineNo: idx + 1,
+        sha,
+        shortSha: '未跟踪',
+        author: '未跟踪文件',
+        timestamp: 0,
+        relativeDate: '工作区',
+        summary: '尚未加入 Git 版本控制的新文件',
+        code: allLines[idx],
+        isUncommitted: true,
+      });
+    }
+    return { filePath: relPath, lines, truncated };
+  } catch {
+    return null;
+  }
 }
 
 async function getBranchesTagsStashes(repoRoot: string) {
@@ -2021,6 +2450,40 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_search_content',
+  {
+    title: '服务端全局关键字检索项目代码',
+    inputSchema: {
+      repoPath: z.string(),
+      query: z.string(),
+      caseSensitive: z.boolean().optional(),
+      wholeWord: z.boolean().optional(),
+      useRegex: z.boolean().optional(),
+      includeGlob: z.string().optional(),
+      excludeGlob: z.string().optional(),
+      maxMatches: z.number().int().min(1).max(1000).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, query, caseSensitive, wholeWord, useRegex, includeGlob, excludeGlob, maxMatches }) => {
+    try {
+      const data = await searchProjectContent(repoPath, {
+        query,
+        caseSensitive,
+        wholeWord,
+        useRegex,
+        includeGlob,
+        excludeGlob,
+        maxMatches,
+      });
+      return { content: [{ type: 'text', text: '完成' }], structuredContent: data };
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: formatErrorMessage(err) }] };
+    }
+  },
+);
+
+server.registerTool(
   'app_get_commit_detail',
   {
     title: '获取提交详情与差异',
@@ -2065,17 +2528,25 @@ server.registerTool(
   'app_get_blame',
   {
     title: '获取文件逐行追溯',
-    inputSchema: { repoPath: z.string(), filePath: z.string() },
+    inputSchema: {
+      repoPath: z.string(),
+      filePath: z.string(),
+      focusLine: z.number().int().min(1).optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, filePath }) => {
+  async ({ repoPath, filePath, focusLine }) => {
     try {
-      const data = await getFileBlame(repoPath, filePath);
+      const data = await getFileBlame(repoPath, filePath, focusLine);
       return { content: [{ type: 'text', text: '完成' }], structuredContent: data };
     } catch (err) {
       const e = err as { stderr?: string; stdout?: string; message?: string };
       const rawMsg = (e.stderr || e.stdout || e.message || String(err)).trim();
       if (/no such path|not tracked/i.test(rawMsg)) {
+        const untrackedData = getUntrackedFileLines(repoPath, filePath, focusLine);
+        if (untrackedData) {
+          return { content: [{ type: 'text', text: '完成' }], structuredContent: untrackedData };
+        }
         return {
           content: [{ type: 'text', text: '该文件尚未提交到仓库，暂无逐行追溯记录' }],
           structuredContent: { filePath, lines: [], truncated: false },

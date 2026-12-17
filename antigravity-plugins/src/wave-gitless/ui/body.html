@@ -253,25 +253,62 @@
 
     <!-- 标签 2：项目目录树与逐行追溯 / 文件历史 / 当前差异 -->
     <section id="tab-tree" class="tab-pane hidden">
-      <div class="tree-workspace">
-        <aside class="panel tree-sidebar">
+      <div id="treeWorkspace" class="tree-workspace">
+        <aside id="treeSidebar" class="panel tree-sidebar">
           <div class="tree-head">
-            <div class="search-wrap">
-              <svg class="ic muted" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-              <input id="treeFilterInput" type="text" class="search-input" placeholder="模糊搜索项目文件（服务端实时检索）…" />
+            <div class="seg-ctrl sm tree-mode-seg">
+              <button id="btnTreeSidebarDir" type="button" class="seg active">目录</button>
+              <button id="btnTreeSidebarSearch" type="button" class="seg" title="全局搜索仓库代码内容 (Ctrl/Cmd+Shift+F)">全局搜索</button>
             </div>
-            <div class="tree-filter-row">
-              <div class="seg-ctrl sm">
-                <button id="treeFilterAllBtn" class="seg active">全部</button>
-                <button id="treeFilterDirtyBtn" class="seg">仅改动</button>
+            <div id="treeDirControls" class="tree-dir-controls">
+              <div class="search-wrap">
+                <svg class="ic muted" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                <input id="treeFilterInput" type="text" class="search-input" placeholder="模糊搜索项目文件（服务端实时检索）…" />
               </div>
-              <span id="treeCountLabel" class="muted-label"></span>
+              <div class="tree-filter-row">
+                <div class="seg-ctrl sm">
+                  <button id="treeFilterAllBtn" class="seg active">全部</button>
+                  <button id="treeFilterDirtyBtn" class="seg">仅改动</button>
+                </div>
+                <span id="treeCountLabel" class="muted-label"></span>
+              </div>
+            </div>
+            <div id="treeGlobalSearchControls" class="gs-controls hidden">
+              <div class="gs-input-row">
+                <div class="search-wrap gs-search-wrap">
+                  <svg class="ic muted" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                  <input id="globalSearchInput" type="text" class="search-input" placeholder="全局搜索代码内容，回车检索…" autocomplete="off" />
+                  <button id="btnGsClear" type="button" class="search-clear-btn hidden" title="清空搜索内容" aria-label="清空搜索内容">×</button>
+                </div>
+                <button id="btnGsCase" type="button" class="gs-opt-btn" title="区分大小写">Aa</button>
+                <button id="btnGsWord" type="button" class="gs-opt-btn" title="全字匹配">ab</button>
+                <button id="btnGsRegex" type="button" class="gs-opt-btn" title="使用正则表达式">.*</button>
+                <button id="btnGsToggleFilters" type="button" class="gs-opt-btn" title="展开/收起包含与排除文件过滤">…</button>
+              </div>
+              <div id="gsFilterDetails" class="gs-filter-details hidden">
+                <input id="globalSearchInclude" type="text" class="input gs-glob-input" placeholder="包含文件（如 *.ts, src/**）" />
+                <input id="globalSearchExclude" type="text" class="input gs-glob-input" placeholder="排除文件（如 dist/**, *.min.js）" />
+              </div>
+              <div class="gs-meta-row">
+                <span id="globalSearchSummary" class="muted-label truncate">输入关键词全局检索代码</span>
+                <div class="btn-row compact">
+                  <button id="btnGsExpandAll" type="button" class="btn ghost xs" title="全部展开">展开</button>
+                  <button id="btnGsCollapseAll" type="button" class="btn ghost xs" title="全部折叠">折叠</button>
+                </div>
+              </div>
             </div>
           </div>
           <div id="projectTree" class="tree-scroll">正在读取项目目录…</div>
+          <div id="globalSearchResults" class="tree-scroll gs-results hidden">
+            <div class="empty-hint">输入关键字即可像 VS Code 一样全局搜索仓库代码</div>
+          </div>
         </aside>
 
-        <div class="panel file-viewer">
+        <div id="treeSplitResizer" class="pane-resizer pane-resizer-col" role="separator" aria-orientation="vertical" title="拖动调整目录栏宽度/高度（双击还原默认）">
+          <span class="pane-resizer-grip" aria-hidden="true"></span>
+        </div>
+
+        <div id="treeFileViewer" class="panel file-viewer">
           <div class="panel-head">
             <div class="file-crumb-wrap">
               <span id="activeFilePath" class="panel-title mono truncate">请在左侧项目目录中选择文件</span>
@@ -311,8 +348,9 @@
 
           <!-- 子视图：文件提交历史 -->
           <div id="viewFileHistory" class="subview hidden">
-            <div class="inspector-split">
+            <div id="fileHistorySplit" class="inspector-split inspector-split-history">
               <div id="fileHistoryList" class="mini-tree"></div>
+              <div id="fileHistorySplitResizer" class="inspector-resizer" role="separator" aria-orientation="vertical" title="拖动调整历史提交列表宽度（双击还原默认）"></div>
               <div id="fileHistDiffView" class="diff-view empty">点击左侧历史记录，查看此文件在该次提交中的代码差异</div>
             </div>
           </div>
@@ -346,9 +384,9 @@
         <div id="preCommitWarnList" class="precommit-list"></div>
       </div>
 
-      <div class="changes-workspace">
-        <div class="changes-sidebar">
-          <div class="panel commit-bar">
+      <div id="changesWorkspace" class="changes-workspace">
+        <div id="changesSidebar" class="changes-sidebar">
+          <div id="commitComposerPanel" class="panel commit-bar">
             <textarea id="commitMsg" rows="2" placeholder="输入提交说明（例如：优化审批列表弹窗交互），或点击「✦ AI 生成」"></textarea>
             <div class="commit-actions-grid">
               <div class="btn-row compact">
@@ -364,7 +402,11 @@
             </div>
           </div>
 
-          <div class="panel list-pane">
+          <div id="changesCommitResizer" class="pane-resizer pane-resizer-row" role="separator" aria-orientation="horizontal" title="上下拖动调整提交说明区与变更列表高度（双击还原默认）">
+            <span class="pane-resizer-grip" aria-hidden="true"></span>
+          </div>
+
+          <div id="changesListPane" class="panel list-pane">
             <div class="panel-head">
               <span class="panel-title">变更文件</span>
               <div class="btn-row compact">
@@ -376,7 +418,11 @@
           </div>
         </div>
 
-        <div class="panel detail-pane">
+        <div id="changesSplitResizer" class="pane-resizer pane-resizer-col" role="separator" aria-orientation="vertical" title="拖动调整工作区侧栏宽度/高度（双击还原默认）">
+          <span class="pane-resizer-grip" aria-hidden="true"></span>
+        </div>
+
+        <div id="changesDetailPane" class="panel detail-pane">
           <div class="panel-head">
             <span id="workingDiffTitle" class="panel-title mono truncate">点击左侧变更文件查看代码差异</span>
             <div class="btn-row compact">

@@ -109,6 +109,29 @@ interface BlameLine {
   isUncommitted: boolean;
 }
 
+interface ContentSearchMatch {
+  lineNo: number;
+  column: number;
+  preview: string;
+  ranges: Array<[number, number]>;
+}
+
+interface ContentSearchFileGroup {
+  path: string;
+  status: TreeFileEntry['status'];
+  matches: ContentSearchMatch[];
+  totalInFile: number;
+  truncatedInFile: boolean;
+}
+
+interface ContentSearchResult {
+  query: string;
+  files: ContentSearchFileGroup[];
+  totalFiles: number;
+  totalMatches: number;
+  truncated: boolean;
+}
+
 interface LocalBranchItem {
   current: boolean;
   name: string;
@@ -294,6 +317,27 @@ const commitFileTree = el<HTMLElement>('commitFileTree');
 const commitDiffView = el<HTMLElement>('commitDiffView');
 
 // 标签 2：目录与追溯
+const treeWorkspace = el<HTMLElement>('treeWorkspace');
+const treeSidebar = el<HTMLElement>('treeSidebar');
+const treeSplitResizer = el<HTMLElement>('treeSplitResizer');
+const treeFileViewer = el<HTMLElement>('treeFileViewer');
+const btnTreeSidebarDir = el<HTMLButtonElement>('btnTreeSidebarDir');
+const btnTreeSidebarSearch = el<HTMLButtonElement>('btnTreeSidebarSearch');
+const treeDirControls = el<HTMLElement>('treeDirControls');
+const treeGlobalSearchControls = el<HTMLElement>('treeGlobalSearchControls');
+const globalSearchInput = el<HTMLInputElement>('globalSearchInput');
+const btnGsClear = el<HTMLButtonElement>('btnGsClear');
+const btnGsCase = el<HTMLButtonElement>('btnGsCase');
+const btnGsWord = el<HTMLButtonElement>('btnGsWord');
+const btnGsRegex = el<HTMLButtonElement>('btnGsRegex');
+const btnGsToggleFilters = el<HTMLButtonElement>('btnGsToggleFilters');
+const gsFilterDetails = el<HTMLElement>('gsFilterDetails');
+const globalSearchInclude = el<HTMLInputElement>('globalSearchInclude');
+const globalSearchExclude = el<HTMLInputElement>('globalSearchExclude');
+const globalSearchSummary = el<HTMLSpanElement>('globalSearchSummary');
+const btnGsExpandAll = el<HTMLButtonElement>('btnGsExpandAll');
+const btnGsCollapseAll = el<HTMLButtonElement>('btnGsCollapseAll');
+const globalSearchResults = el<HTMLElement>('globalSearchResults');
 const treeFilterInput = el<HTMLInputElement>('treeFilterInput');
 const treeFilterAllBtn = el<HTMLButtonElement>('treeFilterAllBtn');
 const treeFilterDirtyBtn = el<HTMLButtonElement>('treeFilterDirtyBtn');
@@ -310,6 +354,8 @@ const fileModeDiff = el<HTMLButtonElement>('fileModeDiff');
 const btnOpenTreeFile = el<HTMLButtonElement>('btnOpenTreeFile');
 const viewFileBlame = el<HTMLElement>('viewFileBlame');
 const viewFileHistory = el<HTMLElement>('viewFileHistory');
+const fileHistorySplit = el<HTMLElement>('fileHistorySplit');
+const fileHistorySplitResizer = el<HTMLElement>('fileHistorySplitResizer');
 const viewFileDiff = el<HTMLElement>('viewFileDiff');
 const blameContainer = el<HTMLElement>('blameContainer');
 const fileHistoryList = el<HTMLElement>('fileHistoryList');
@@ -317,6 +363,13 @@ const fileHistDiffView = el<HTMLElement>('fileHistDiffView');
 const treeFileDiffView = el<HTMLElement>('treeFileDiffView');
 
 // 标签 3：工作区变更
+const changesWorkspace = el<HTMLElement>('changesWorkspace');
+const changesSidebar = el<HTMLElement>('changesSidebar');
+const commitComposerPanel = el<HTMLElement>('commitComposerPanel');
+const changesCommitResizer = el<HTMLElement>('changesCommitResizer');
+const changesListPane = el<HTMLElement>('changesListPane');
+const changesSplitResizer = el<HTMLElement>('changesSplitResizer');
+const changesDetailPane = el<HTMLElement>('changesDetailPane');
 const mergeStateBar = el<HTMLElement>('mergeStateBar');
 const mergeStateText = el<HTMLSpanElement>('mergeStateText');
 const btnAbortConflict = el<HTMLButtonElement>('btnAbortConflict');
@@ -457,6 +510,24 @@ const expandedDirs = new Set<string>();
 let treeSearchFiles: TreeFileEntry[] | null = null;
 let treeSearchStats = { totalMatched: 0, totalFiles: 0, truncated: false };
 let treeSearchTimer: number | null = null;
+let treeSidebarMode: 'dir' | 'search' = 'dir';
+let gsCaseSensitive = false;
+let gsWholeWord = false;
+let gsUseRegex = false;
+let gsFiltersOpen = false;
+const gsCollapsedFiles = new Set<string>();
+let gsReqSeq = 0;
+let gsTimer: number | null = null;
+let gsResults: ContentSearchResult | null = null;
+let gsActiveMatchKey = '';
+let pendingBlameFocus: {
+  filePath: string;
+  lineNo: number;
+  query: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  useRegex: boolean;
+} | null = null;
 
 // Diff caches for instant layout/wrap toggle
 let lastCommitDiffText = '';
@@ -3255,7 +3326,7 @@ async function selectTreeFile(filePath: string) {
   else await loadTreeFileDiff(filePath);
 }
 
-function setFileViewMode(mode: typeof fileViewMode) {
+function setFileViewMode(mode: typeof fileViewMode, skipAutoLoad = false) {
   fileViewMode = mode;
   fileModeBlame.classList.toggle('active', mode === 'blame');
   fileModeHistory.classList.toggle('active', mode === 'history');
@@ -3268,19 +3339,338 @@ function setFileViewMode(mode: typeof fileViewMode) {
   if (mode === 'history') flushDirtyDiffView('fileHist');
   else if (mode === 'diff') flushDirtyDiffView('treeFile');
 
-  if (selectedTreeFile) {
+  if (!skipAutoLoad && selectedTreeFile) {
     if (mode === 'blame') void loadFileBlame(selectedTreeFile);
     else if (mode === 'history') void loadFileHistory(selectedTreeFile);
     else void loadTreeFileDiff(selectedTreeFile);
   }
 }
 
-async function loadFileBlame(filePath: string) {
+function appendHighlightedText(
+  parent: HTMLElement,
+  text: string,
+  ranges: Array<[number, number]>,
+) {
+  if (!ranges || ranges.length === 0) {
+    parent.textContent = text;
+    return;
+  }
+  let pos = 0;
+  for (const [start, end] of ranges) {
+    if (start > pos) {
+      parent.appendChild(document.createTextNode(text.slice(pos, start)));
+    }
+    const mark = document.createElement('mark');
+    mark.className = 'search-hl';
+    mark.textContent = text.slice(start, end);
+    parent.appendChild(mark);
+    pos = end;
+  }
+  if (pos < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(pos)));
+  }
+}
+
+function findClientMatchRanges(
+  line: string,
+  query: string,
+  opts: { caseSensitive: boolean; wholeWord: boolean; useRegex: boolean },
+): Array<[number, number]> {
+  if (!query) return [];
+  try {
+    const escaped = opts.useRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = opts.wholeWord
+      ? `(?<![A-Za-z0-9_])(?:${escaped})(?![A-Za-z0-9_])`
+      : escaped;
+    const re = new RegExp(pattern, opts.caseSensitive ? 'g' : 'gi');
+    const ranges: Array<[number, number]> = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+      const start = m.index;
+      const len = m[0].length;
+      if (len === 0) {
+        re.lastIndex = start + 1;
+        if (re.lastIndex > line.length) break;
+        continue;
+      }
+      ranges.push([start, start + len]);
+      if (ranges.length >= 30) break;
+    }
+    return ranges;
+  } catch {
+    return [];
+  }
+}
+
+function focusBlameLine(
+  lineNo: number,
+  highlightSpec?: { query: string; caseSensitive: boolean; wholeWord: boolean; useRegex: boolean },
+): boolean {
+  const targetRow = blameContainer.querySelector<HTMLElement>(`.blame-row[data-line-no="${lineNo}"]`);
+  if (!targetRow) return false;
+
+  blameContainer.querySelectorAll('.blame-row.selected, .blame-row.search-target').forEach((n) => {
+    n.classList.remove('selected', 'search-target');
+  });
+  targetRow.classList.add('selected', 'search-target');
+
+  if (highlightSpec?.query) {
+    const codeEl = targetRow.querySelector<HTMLElement>('.blame-code');
+    if (codeEl) {
+      const rawCode = codeEl.textContent || '';
+      const ranges = findClientMatchRanges(rawCode, highlightSpec.query, highlightSpec);
+      if (ranges.length > 0) {
+        codeEl.textContent = '';
+        appendHighlightedText(codeEl, rawCode, ranges);
+      }
+    }
+  }
+
+  targetRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const blameMeta = (targetRow as HTMLElement & { __blameMeta?: NonNullable<typeof pinnedContext> }).__blameMeta;
+  if (blameMeta) {
+    updatePinnedBlame(blameMeta);
+  }
+  return true;
+}
+
+function setTreeSidebarMode(mode: 'dir' | 'search') {
+  treeSidebarMode = mode;
+  btnTreeSidebarDir.classList.toggle('active', mode === 'dir');
+  btnTreeSidebarSearch.classList.toggle('active', mode === 'search');
+  treeDirControls.classList.toggle('hidden', mode !== 'dir');
+  projectTreeEl.classList.toggle('hidden', mode !== 'dir');
+  treeGlobalSearchControls.classList.toggle('hidden', mode !== 'search');
+  globalSearchResults.classList.toggle('hidden', mode !== 'search');
+  if (mode === 'search') {
+    window.setTimeout(() => {
+      globalSearchInput.focus();
+      globalSearchInput.select();
+    }, 0);
+  }
+}
+
+function updateGsClearBtn() {
+  btnGsClear.classList.toggle('hidden', !globalSearchInput.value);
+}
+
+function renderGlobalSearchResults() {
+  globalSearchResults.innerHTML = '';
+  const query = globalSearchInput.value.trim();
+  if (!query) {
+    globalSearchSummary.textContent = '输入关键词全局检索代码';
+    globalSearchResults.innerHTML = '<div class="empty-hint">输入关键字即可像 VS Code 一样全局搜索仓库代码</div>';
+    return;
+  }
+
+  if (!gsResults) {
+    globalSearchResults.innerHTML = '<div class="empty-hint">正在检索代码…</div>';
+    return;
+  }
+
+  const res = gsResults;
+  if (res.files.length === 0) {
+    globalSearchSummary.textContent = '0 个结果';
+    globalSearchResults.innerHTML = '<div class="empty-hint">未找到匹配的代码内容，请尝试调整关键词或过滤条件</div>';
+    return;
+  }
+
+  globalSearchSummary.textContent = res.truncated
+    ? `${res.totalFiles} 个文件 · ${res.totalMatches}+ 处匹配（已截断，可缩小包含范围）`
+    : `${res.totalFiles} 个文件 · ${res.totalMatches} 处匹配`;
+
+  const frag = document.createDocumentFragment();
+  for (const file of res.files) {
+    const group = document.createElement('div');
+    group.className = 'gs-file-group';
+    const isCollapsed = gsCollapsedFiles.has(file.path);
+
+    const slashIdx = file.path.lastIndexOf('/');
+    const baseName = slashIdx >= 0 ? file.path.slice(slashIdx + 1) : file.path;
+    const dirName = slashIdx >= 0 ? file.path.slice(0, slashIdx) : '';
+    const ext = extBadge(baseName);
+
+    const head = document.createElement('div');
+    head.className = 'gs-file-head';
+    head.title = file.path;
+    const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    chev.setAttribute('class', `tree-chevron ${isCollapsed ? '' : 'open'}`);
+    chev.setAttribute('viewBox', '0 0 12 12');
+    chev.setAttribute('fill', 'none');
+    chev.innerHTML =
+      '<path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>';
+
+    const extEl = document.createElement('span');
+    extEl.className = `ext-tag ${ext.cls}`;
+    extEl.textContent = ext.text;
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'truncate';
+    nameEl.textContent = baseName;
+
+    head.append(chev, extEl, nameEl);
+
+    if (dirName) {
+      const dirEl = document.createElement('span');
+      dirEl.className = 'gs-file-dir truncate';
+      dirEl.textContent = dirName;
+      head.appendChild(dirEl);
+    }
+
+    if (file.status) {
+      const st = statusMeta(file.status);
+      const stEl = document.createElement('span');
+      stEl.className = `tree-status ts-${st.cls}`;
+      stEl.title = st.label;
+      stEl.textContent = st.short;
+      head.appendChild(stEl);
+    }
+
+    const cntEl = document.createElement('span');
+    cntEl.className = 'gs-file-count';
+    cntEl.textContent = file.truncatedInFile ? `${file.matches.length}+` : String(file.matches.length);
+    head.appendChild(cntEl);
+
+    head.addEventListener('click', () => {
+      if (gsCollapsedFiles.has(file.path)) gsCollapsedFiles.delete(file.path);
+      else gsCollapsedFiles.add(file.path);
+      renderGlobalSearchResults();
+    });
+    group.appendChild(head);
+
+    if (!isCollapsed) {
+      const list = document.createElement('div');
+      list.className = 'gs-match-list';
+      for (const m of file.matches) {
+        const matchKey = `${file.path}::${m.lineNo}`;
+        const row = document.createElement('div');
+        row.className = `gs-match-row ${gsActiveMatchKey === matchKey ? 'selected' : ''}`;
+        row.title = `${file.path}:${m.lineNo}:${m.column}`;
+
+        const lno = document.createElement('span');
+        lno.className = 'gs-lno';
+        lno.textContent = String(m.lineNo);
+
+        const snippet = document.createElement('span');
+        snippet.className = 'gs-snippet';
+        appendHighlightedText(snippet, m.preview || ' ', m.ranges);
+
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'gs-open-btn';
+        openBtn.title = '在编辑器中打开并定位到此行';
+        openBtn.textContent = '↗';
+        openBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void openFileInHost(file.path, m.lineNo);
+        });
+
+        row.append(lno, snippet, openBtn);
+        row.addEventListener('click', () => {
+          gsActiveMatchKey = matchKey;
+          globalSearchResults.querySelectorAll('.gs-match-row.selected').forEach((n) => n.classList.remove('selected'));
+          row.classList.add('selected');
+          void jumpToGlobalSearchMatch(file.path, m.lineNo);
+        });
+        row.addEventListener('dblclick', () => {
+          void openFileInHost(file.path, m.lineNo);
+        });
+        list.appendChild(row);
+      }
+      group.appendChild(list);
+    }
+
+    frag.appendChild(group);
+  }
+  globalSearchResults.appendChild(frag);
+}
+
+async function jumpToGlobalSearchMatch(filePath: string, lineNo: number) {
+  const focusSpec = {
+    filePath,
+    lineNo,
+    query: globalSearchInput.value.trim(),
+    caseSensitive: gsCaseSensitive,
+    wholeWord: gsWholeWord,
+    useRegex: gsUseRegex,
+  };
+  pendingBlameFocus = focusSpec;
+
+  if (fileViewMode !== 'blame') {
+    setFileViewMode('blame', true);
+  }
+
+  const sameFile = selectedTreeFile === filePath;
+  selectedTreeFile = filePath;
+  activeFilePathEl.textContent = filePath;
+  activeFilePathEl.title = filePath;
+  btnOpenTreeFile.classList.remove('hidden');
+  projectTreeEl.querySelectorAll<HTMLElement>('.tree-node[data-file-path]').forEach((node) => {
+    node.classList.toggle('selected', node.dataset.filePath === filePath);
+  });
+
+  if (sameFile && focusBlameLine(lineNo, focusSpec)) {
+    pendingBlameFocus = null;
+    return;
+  }
+
+  await loadFileBlame(filePath, lineNo);
+}
+
+async function runGlobalContentSearch() {
+  const root = state.overview?.repoRoot;
+  if (!root) return;
+  const query = globalSearchInput.value;
+  if (!query.trim()) {
+    gsReqSeq += 1;
+    gsResults = null;
+    renderGlobalSearchResults();
+    return;
+  }
+
+  const reqId = ++gsReqSeq;
+  globalSearchSummary.textContent = '全局检索中…';
+  globalSearchResults.innerHTML = '<div class="empty-hint">正在全局检索仓库代码…</div>';
+
+  const data = await callServerRaw(
+    'app_search_content',
+    {
+      repoPath: root,
+      query,
+      caseSensitive: gsCaseSensitive,
+      wholeWord: gsWholeWord,
+      useRegex: gsUseRegex,
+      includeGlob: globalSearchInclude.value.trim() || undefined,
+      excludeGlob: globalSearchExclude.value.trim() || undefined,
+      maxMatches: 300,
+    },
+    { silentError: true },
+  );
+
+  if (reqId !== gsReqSeq || state.overview?.repoRoot !== root) return;
+  if (!data || typeof data.__error === 'string') {
+    const errText = (data && typeof data.__error === 'string' && data.__error) || '全局检索失败';
+    globalSearchSummary.textContent = '检索失败';
+    globalSearchResults.innerHTML = `<div class="graph-feedback-box is-error"><div class="graph-feedback-msg">${escapeHtml(
+      errText,
+    )}</div></div>`;
+    return;
+  }
+
+  gsResults = (data as unknown as ContentSearchResult) || { query, files: [], totalFiles: 0, totalMatches: 0, truncated: false };
+  gsCollapsedFiles.clear();
+  gsActiveMatchKey = '';
+  renderGlobalSearchResults();
+}
+
+async function loadFileBlame(filePath: string, focusLine?: number) {
   const root = state.overview?.repoRoot;
   if (!root) return;
   const reqId = ++blameReqSeq;
   blameContainer.innerHTML = '<div class="empty-hint">正在分析逐行追溯…</div>';
-  const data = await callServer('app_get_blame', { repoPath: root, filePath });
+  const args: Record<string, unknown> = { repoPath: root, filePath };
+  if (focusLine && focusLine > 0) args.focusLine = focusLine;
+  const data = await callServer('app_get_blame', args);
   if (reqId !== blameReqSeq || state.overview?.repoRoot !== root) return;
   const lines = (data?.lines as BlameLine[] | undefined) || [];
   if (lines.length === 0) {
@@ -3293,8 +3683,22 @@ async function loadFileBlame(filePath: string) {
   let prevSha = '';
 
   for (const l of lines) {
-    const row = document.createElement('div');
+    const row = document.createElement('div') as HTMLElement & { __blameMeta?: NonNullable<typeof pinnedContext> };
     row.className = 'blame-row';
+    row.dataset.lineNo = String(l.lineNo);
+
+    const pinnedInfo: NonNullable<typeof pinnedContext> = {
+      mode: 'blame',
+      sha: l.sha,
+      shortSha: l.shortSha,
+      author: l.author,
+      relativeDate: l.relativeDate,
+      summary: l.summary,
+      filePath,
+      lineNo: l.lineNo,
+      isUncommitted: l.isUncommitted,
+    };
+    row.__blameMeta = pinnedInfo;
 
     const heat = document.createElement('div');
     heat.className = `blame-heat ${heatClass(l.timestamp, l.isUncommitted)}`;
@@ -3316,25 +3720,25 @@ async function loadFileBlame(filePath: string) {
 
     row.append(heat, gutter, lno, code);
     row.addEventListener('click', () => {
-      blameContainer.querySelectorAll('.blame-row.selected').forEach((n) => n.classList.remove('selected'));
-      row.classList.add('selected');
-      updatePinnedBlame({
-        mode: 'blame',
-        sha: l.sha,
-        shortSha: l.shortSha,
-        author: l.author,
-        relativeDate: l.relativeDate,
-        summary: l.summary,
-        filePath,
-        lineNo: l.lineNo,
-        isUncommitted: l.isUncommitted,
+      blameContainer.querySelectorAll('.blame-row.selected, .blame-row.search-target').forEach((n) => {
+        n.classList.remove('selected', 'search-target');
       });
+      row.classList.add('selected');
+      updatePinnedBlame(pinnedInfo);
     });
 
     frag.appendChild(row);
     prevSha = l.sha;
   }
   blameContainer.appendChild(frag);
+
+  const pending = pendingBlameFocus;
+  if (pending && pending.filePath === filePath) {
+    pendingBlameFocus = null;
+    if (focusBlameLine(pending.lineNo, pending)) {
+      return;
+    }
+  }
 
   const first = lines[0];
   updatePinnedBlame({
@@ -4195,6 +4599,14 @@ function resetRepoSelections() {
   dirEntriesCache.clear();
   treeSearchFiles = null;
   treeFilterInput.value = '';
+  gsReqSeq += 1;
+  gsResults = null;
+  gsCollapsedFiles.clear();
+  gsActiveMatchKey = '';
+  pendingBlameFocus = null;
+  globalSearchInput.value = '';
+  updateGsClearBtn();
+  renderGlobalSearchResults();
   graphLocalBranchesCache = [];
   graphRemoteBranchesCache = [];
   graphAuthorDatalist.innerHTML = '';
@@ -4583,6 +4995,271 @@ graphList.addEventListener('scroll', () => {
   });
 })();
 
+// Safe localStorage helpers for persisting resizable pane dimensions inside Webview / sandbox iframes
+function readLayoutPref(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeLayoutPref(key: string, val: string) {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function removeLayoutPref(key: string) {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function bindAdaptivePaneResizer(opts: {
+  container: HTMLElement;
+  firstPane: HTMLElement;
+  secondPane: HTMLElement;
+  resizer: HTMLElement;
+  mode: 'col' | 'row' | 'auto';
+  colCssVar?: string;
+  rowCssVar?: string;
+  colStorageKey?: string;
+  rowStorageKey?: string;
+  minFirstCol?: number;
+  maxFirstColRatio?: number;
+  minSecondCol?: number;
+  minFirstRow?: number;
+  maxFirstRowRatio?: number;
+  minSecondRow?: number;
+  asRowPercent?: boolean;
+  onApply?: (axis: 'col' | 'row', px: number) => void;
+  onReset?: () => void;
+}) {
+  if (opts.colCssVar && opts.colStorageKey) {
+    const savedCol = readLayoutPref(opts.colStorageKey);
+    if (savedCol) opts.container.style.setProperty(opts.colCssVar, savedCol);
+  }
+  if (opts.rowCssVar && opts.rowStorageKey) {
+    const savedRow = readLayoutPref(opts.rowStorageKey);
+    if (savedRow) {
+      opts.container.style.setProperty(opts.rowCssVar, savedRow);
+      if (opts.onApply && savedRow.endsWith('px')) {
+        const px = parseFloat(savedRow);
+        if (Number.isFinite(px)) opts.onApply('row', px);
+      }
+    }
+  }
+
+  let dragging = false;
+  let activeAxis: 'col' | 'row' = 'col';
+  let activePointerId = -1;
+  let startPos = 0;
+  let startSize = 0;
+  let latestPos = 0;
+  let cachedTotal = 600;
+  let cachedMin = 120;
+  let cachedMax = 480;
+  let lastAppliedPx = -1;
+  let rafId = 0;
+
+  const commitSize = () => {
+    rafId = 0;
+    if (!dragging) return;
+    const nextPx = Math.min(cachedMax, Math.max(cachedMin, Math.round(startSize + (latestPos - startPos))));
+    if (nextPx !== lastAppliedPx) {
+      lastAppliedPx = nextPx;
+      const cssVar = activeAxis === 'col' ? opts.colCssVar : opts.rowCssVar;
+      if (cssVar) {
+        opts.container.style.setProperty(cssVar, `${nextPx}px`);
+      }
+      opts.onApply?.(activeAxis, nextPx);
+    }
+  };
+
+  const onMove = (e: PointerEvent) => {
+    if (!dragging) return;
+    latestPos = activeAxis === 'col' ? e.clientX : e.clientY;
+    if (!rafId) {
+      rafId = requestAnimationFrame(commitSize);
+    }
+  };
+
+  const onUp = () => {
+    if (!dragging) return;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      commitSize();
+    }
+    if (lastAppliedPx > 0) {
+      const cssVar = activeAxis === 'col' ? opts.colCssVar : opts.rowCssVar;
+      const storageKey = activeAxis === 'col' ? opts.colStorageKey : opts.rowStorageKey;
+      let persistedValue = `${lastAppliedPx}px`;
+      if (activeAxis === 'row' && opts.asRowPercent && cachedTotal > 0 && cssVar) {
+        const pct = (lastAppliedPx / cachedTotal) * 100;
+        persistedValue = `${pct.toFixed(2)}%`;
+        opts.container.style.setProperty(cssVar, persistedValue);
+      }
+      if (storageKey) {
+        writeLayoutPref(storageKey, persistedValue);
+      }
+    }
+    dragging = false;
+    if (activePointerId >= 0) {
+      try {
+        opts.resizer.releasePointerCapture(activePointerId);
+      } catch {
+        // ignore
+      }
+      activePointerId = -1;
+    }
+    opts.resizer.classList.remove('dragging');
+    document.documentElement.classList.remove('is-resizing');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    window.dispatchEvent(new Event('wave-resize-end'));
+  };
+
+  opts.resizer.addEventListener('pointerdown', (e: PointerEvent) => {
+    e.preventDefault();
+    const firstRect = opts.firstPane.getBoundingClientRect();
+    const secondRect = opts.secondPane.getBoundingClientRect();
+    if (opts.mode === 'auto') {
+      activeAxis = firstRect.bottom <= secondRect.top + 16 ? 'row' : 'col';
+    } else {
+      activeAxis = opts.mode;
+    }
+
+    dragging = true;
+    activePointerId = e.pointerId;
+    startPos = activeAxis === 'col' ? e.clientX : e.clientY;
+    latestPos = startPos;
+
+    if (activeAxis === 'col') {
+      startSize = firstRect.width;
+      cachedTotal = opts.container.clientWidth || 800;
+      const resizerSize = opts.resizer.offsetWidth || 8;
+      cachedMin = opts.minFirstCol ?? 160;
+      const maxByRatio = Math.floor(cachedTotal * (opts.maxFirstColRatio ?? 0.65));
+      const maxBySecond = cachedTotal - resizerSize - (opts.minSecondCol ?? 220);
+      cachedMax = Math.max(cachedMin, Math.min(maxByRatio, maxBySecond));
+    } else {
+      startSize = firstRect.height;
+      cachedTotal = opts.container.clientHeight || 600;
+      const resizerSize = opts.resizer.offsetHeight || 8;
+      cachedMin = opts.minFirstRow ?? 100;
+      const maxByRatio = Math.floor(cachedTotal * (opts.maxFirstRowRatio ?? 0.72));
+      const maxBySecond = cachedTotal - resizerSize - (opts.minSecondRow ?? 120);
+      cachedMax = Math.max(cachedMin, Math.min(maxByRatio, maxBySecond));
+    }
+
+    lastAppliedPx = Math.round(startSize);
+    try {
+      opts.resizer.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    opts.resizer.classList.add('dragging');
+    document.documentElement.classList.add('is-resizing');
+    document.body.style.cursor = activeAxis === 'col' ? 'col-resize' : 'row-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+
+  opts.resizer.addEventListener('dblclick', () => {
+    if (opts.colCssVar) opts.container.style.removeProperty(opts.colCssVar);
+    if (opts.rowCssVar) opts.container.style.removeProperty(opts.rowCssVar);
+    if (opts.colStorageKey) removeLayoutPref(opts.colStorageKey);
+    if (opts.rowStorageKey) removeLayoutPref(opts.rowStorageKey);
+    opts.onReset?.();
+    window.dispatchEvent(new Event('wave-resize-end'));
+  });
+}
+
+// Tab 2 (目录与追溯): 左侧目录/全局搜索栏宽度或高度（窄屏自适应上下高度）
+bindAdaptivePaneResizer({
+  container: treeWorkspace,
+  firstPane: treeSidebar,
+  secondPane: treeFileViewer,
+  resizer: treeSplitResizer,
+  mode: 'auto',
+  colCssVar: '--tree-side-w',
+  rowCssVar: '--tree-side-h',
+  colStorageKey: 'wave_gl_tree_side_w',
+  rowStorageKey: 'wave_gl_tree_side_h',
+  minFirstCol: 170,
+  maxFirstColRatio: 0.62,
+  minSecondCol: 260,
+  minFirstRow: 120,
+  maxFirstRowRatio: 0.7,
+  minSecondRow: 160,
+  asRowPercent: true,
+});
+
+// Tab 2 -> 提交历史子视图：左侧历史提交列表宽度
+bindAdaptivePaneResizer({
+  container: fileHistorySplit,
+  firstPane: fileHistoryList,
+  secondPane: fileHistDiffView,
+  resizer: fileHistorySplitResizer,
+  mode: 'col',
+  colCssVar: '--file-hist-col-w',
+  colStorageKey: 'wave_gl_file_hist_w',
+  minFirstCol: 150,
+  maxFirstColRatio: 0.52,
+  minSecondCol: 240,
+});
+
+// Tab 3 (工作区变更): 左侧提交+文件栏宽度或高度（窄屏自适应上下高度）
+bindAdaptivePaneResizer({
+  container: changesWorkspace,
+  firstPane: changesSidebar,
+  secondPane: changesDetailPane,
+  resizer: changesSplitResizer,
+  mode: 'auto',
+  colCssVar: '--changes-side-w',
+  rowCssVar: '--changes-side-h',
+  colStorageKey: 'wave_gl_changes_side_w',
+  rowStorageKey: 'wave_gl_changes_side_h',
+  minFirstCol: 200,
+  maxFirstColRatio: 0.6,
+  minSecondCol: 280,
+  minFirstRow: 160,
+  maxFirstRowRatio: 0.72,
+  minSecondRow: 160,
+  asRowPercent: true,
+});
+
+// Tab 3 (工作区变更): 左侧提交说明区 vs 变更文件列表高度
+bindAdaptivePaneResizer({
+  container: changesSidebar,
+  firstPane: commitComposerPanel,
+  secondPane: changesListPane,
+  resizer: changesCommitResizer,
+  mode: 'row',
+  rowCssVar: '--changes-commit-h',
+  rowStorageKey: 'wave_gl_changes_commit_h',
+  minFirstRow: 108,
+  maxFirstRowRatio: 0.72,
+  minSecondRow: 120,
+  asRowPercent: false,
+  onApply: () => {
+    commitComposerPanel.classList.add('has-custom-height');
+  },
+  onReset: () => {
+    commitComposerPanel.classList.remove('has-custom-height');
+  },
+});
+
 // Commit node quick actions
 btnCommitCherryPick.addEventListener('click', () => {
   if (!selectedCommit) return;
@@ -4683,6 +5360,103 @@ treeFilterInput.addEventListener('input', () => {
   treeSearchTimer = window.setTimeout(() => {
     void runServerFileSearch(val);
   }, 180);
+});
+
+// 目录与追溯：目录 / 全局搜索切换与检索交互
+btnTreeSidebarDir.addEventListener('click', () => setTreeSidebarMode('dir'));
+btnTreeSidebarSearch.addEventListener('click', () => setTreeSidebarMode('search'));
+
+const scheduleGlobalSearch = (delayMs = 260) => {
+  if (gsTimer) window.clearTimeout(gsTimer);
+  if (!globalSearchInput.value.trim()) {
+    gsReqSeq += 1;
+    gsResults = null;
+    renderGlobalSearchResults();
+    return;
+  }
+  gsTimer = window.setTimeout(() => {
+    void runGlobalContentSearch();
+  }, delayMs);
+};
+
+globalSearchInput.addEventListener('input', () => {
+  updateGsClearBtn();
+  scheduleGlobalSearch(260);
+});
+globalSearchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (gsTimer) window.clearTimeout(gsTimer);
+    void runGlobalContentSearch();
+  } else if (e.key === 'Escape') {
+    if (globalSearchInput.value) {
+      e.preventDefault();
+      globalSearchInput.value = '';
+      updateGsClearBtn();
+      scheduleGlobalSearch(0);
+    }
+  }
+});
+btnGsClear.addEventListener('click', () => {
+  globalSearchInput.value = '';
+  updateGsClearBtn();
+  scheduleGlobalSearch(0);
+  globalSearchInput.focus();
+});
+
+btnGsCase.addEventListener('click', () => {
+  gsCaseSensitive = !gsCaseSensitive;
+  btnGsCase.classList.toggle('active', gsCaseSensitive);
+  if (globalSearchInput.value.trim()) void runGlobalContentSearch();
+});
+btnGsWord.addEventListener('click', () => {
+  gsWholeWord = !gsWholeWord;
+  btnGsWord.classList.toggle('active', gsWholeWord);
+  if (globalSearchInput.value.trim()) void runGlobalContentSearch();
+});
+btnGsRegex.addEventListener('click', () => {
+  gsUseRegex = !gsUseRegex;
+  btnGsRegex.classList.toggle('active', gsUseRegex);
+  if (globalSearchInput.value.trim()) void runGlobalContentSearch();
+});
+btnGsToggleFilters.addEventListener('click', () => {
+  gsFiltersOpen = !gsFiltersOpen;
+  btnGsToggleFilters.classList.toggle('active', gsFiltersOpen);
+  gsFilterDetails.classList.toggle('hidden', !gsFiltersOpen);
+});
+
+globalSearchInclude.addEventListener('input', () => scheduleGlobalSearch(320));
+globalSearchExclude.addEventListener('input', () => scheduleGlobalSearch(320));
+globalSearchInclude.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (gsTimer) window.clearTimeout(gsTimer);
+    void runGlobalContentSearch();
+  }
+});
+globalSearchExclude.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (gsTimer) window.clearTimeout(gsTimer);
+    void runGlobalContentSearch();
+  }
+});
+
+btnGsCollapseAll.addEventListener('click', () => {
+  if (!gsResults) return;
+  for (const f of gsResults.files) gsCollapsedFiles.add(f.path);
+  renderGlobalSearchResults();
+});
+btnGsExpandAll.addEventListener('click', () => {
+  gsCollapsedFiles.clear();
+  renderGlobalSearchResults();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (activeTab === 'tree' && (e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    setTreeSidebarMode('search');
+  }
 });
 
 fileModeBlame.addEventListener('click', () => setFileViewMode('blame'));
