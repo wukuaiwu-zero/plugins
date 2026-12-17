@@ -16,13 +16,26 @@ interface GitFileChange {
   conflicted: boolean;
 }
 
+type UpstreamStatus =
+  | 'tracked'
+  | 'matched-remote'
+  | 'unpublished'
+  | 'gone'
+  | 'no-remote'
+  | 'detached'
+  | 'unborn';
+
 interface RepoOverview {
   repoRoot: string;
   repoName: string;
   branch: string;
   upstream: string;
+  upstreamExplicit?: boolean;
+  upstreamStatus?: UpstreamStatus;
   ahead: number;
   behind: number;
+  lastFetchedAt?: number;
+  syncError?: string;
   remoteUrl: string;
   mergeState?: 'none' | 'merge' | 'cherry-pick' | 'revert' | 'rebase';
   changes: GitFileChange[];
@@ -104,6 +117,11 @@ interface LocalBranchItem {
   relativeDate: string;
   subject: string;
   merged: boolean;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+  upstreamGone?: boolean;
+  unpublished?: boolean;
 }
 
 interface RemoteBranchItem {
@@ -207,7 +225,11 @@ const branchPopList = el<HTMLElement>('branchPopList');
 const chkAutoStashSwitch = el<HTMLInputElement>('chkAutoStashSwitch');
 const btnBypassProxy = el<HTMLButtonElement>('btnBypassProxy');
 const proxyToggleLabel = el<HTMLSpanElement>('proxyToggleLabel');
-const syncPill = el<HTMLSpanElement>('syncPill');
+const syncPill = el<HTMLButtonElement>('syncPill');
+const btnPull = el<HTMLButtonElement>('btnPull');
+const btnPush = el<HTMLButtonElement>('btnPush');
+const pullBadge = el<HTMLSpanElement>('pullBadge');
+const pushBadge = el<HTMLSpanElement>('pushBadge');
 const changesBadge = el<HTMLSpanElement>('changesBadge');
 const toastBar = el<HTMLElement>('toastBar');
 
@@ -909,6 +931,7 @@ function renderBranchPopoverList() {
       const badges = [
         b.current ? '<span class="ref-badge ref-head">当前</span>' : '',
         !b.current && b.merged ? '<span class="merged-badge">已合</span>' : '',
+        buildBranchSyncBadgesHtml(b),
       ].join('');
       row.innerHTML = `<div class="branch-pop-item-main">${badges}<span class="branch-pop-name truncate" title="${escapeHtml(
         b.name,
@@ -1035,28 +1058,219 @@ async function checkoutBranchFromPopover(target: string, forceStash = false) {
 // ============================================================
 // 仓库概览与静默聚焦刷新
 // ============================================================
+let remoteSyncInFlightRepo = '';
+
+function formatSyncTimeAgo(tsMs?: number): string {
+  if (!tsMs || tsMs <= 0) return '尚未同步远端';
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 15) return '刚刚';
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小时前`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay} 天前`;
+}
+
+function buildBranchSyncBadgesHtml(b: LocalBranchItem): string {
+  const parts: string[] = [];
+  if (b.upstreamGone) {
+    parts.push('<span class="branch-sync-badge gone" title="对应远端分支已被删除">远端已删</span>');
+  } else if (b.unpublished) {
+    parts.push('<span class="branch-sync-badge unpublished" title="仅本地存在，尚未推送到远端">未发布</span>');
+  }
+  if (b.ahead && b.ahead > 0) {
+    parts.push(`<span class="branch-sync-badge ahead" title="领先远端 ${b.ahead} 个提交（待推送）">↑${b.ahead}</span>`);
+  }
+  if (b.behind && b.behind > 0) {
+    parts.push(`<span class="branch-sync-badge behind" title="落后远端 ${b.behind} 个提交（待拉取）">↓${b.behind}</span>`);
+  }
+  return parts.join('');
+}
+
 function overviewSignature(ov: RepoOverview | null): string {
   if (!ov) return 'null';
   const ch = ov.changes.map((c) => `${c.path}:${c.indexStatus}${c.worktreeStatus}`).join('\n');
-  return `${ov.repoRoot}|${ov.branch}|${ov.upstream}|${ov.ahead}|${ov.behind}|${ov.mergeState || 'none'}|${ch}`;
+  return `${ov.repoRoot}|${ov.branch}|${ov.upstream}|${ov.upstreamStatus || ''}|${ov.ahead}|${ov.behind}|${ov.mergeState || 'none'}|${ch}`;
+}
+
+function renderSyncControls(ov: RepoOverview) {
+  const status: UpstreamStatus =
+    ov.upstreamStatus || (ov.upstream ? 'tracked' : ov.remoteUrl ? 'unpublished' : 'no-remote');
+  const isSyncing = remoteSyncInFlightRepo === ov.repoRoot;
+  const syncAgeText = formatSyncTimeAgo(ov.lastFetchedAt);
+  const errNote = ov.syncError ? `\n上次后台检查失败：${ov.syncError}` : '';
+  const refLabel = ov.upstream
+    ? ov.upstreamExplicit === false
+      ? `同名远端 ${ov.upstream}（未绑定上游）`
+      : ov.upstream
+    : '';
+
+  syncPill.className = 'pill sync';
+  if (isSyncing) syncPill.classList.add('is-syncing');
+
+  if (status === 'no-remote') {
+    syncPill.textContent = '无远端';
+    syncPill.classList.add('is-muted');
+    syncPill.title = '当前仓库未配置远程仓库（origin）';
+  } else if (status === 'detached') {
+    syncPill.textContent = '游离 HEAD';
+    syncPill.classList.add('is-muted');
+    syncPill.title = '当前处于游离提交状态，未指向本地分支';
+  } else if (status === 'unborn') {
+    syncPill.textContent = '尚未提交';
+    syncPill.classList.add('is-muted');
+    syncPill.title = '当前分支还没有任何提交记录';
+  } else if (status === 'gone') {
+    syncPill.textContent = ov.ahead > 0 ? `远端已删 · ↑${ov.ahead}` : '远端已删';
+    syncPill.classList.add('is-gone');
+    syncPill.title = `跟踪的远端分支（${ov.upstream || 'origin'}）已被删除${
+      ov.ahead > 0 ? `，本地还有 ${ov.ahead} 个未推送提交` : ''
+    }\n上次检查：${syncAgeText}${errNote}\n点击重新检查远端状态`;
+  } else if (status === 'unpublished') {
+    syncPill.textContent = ov.ahead > 0 ? `未发布 · ↑${ov.ahead}` : '仅本地分支';
+    syncPill.classList.add('is-unpublished');
+    syncPill.title =
+      ov.ahead > 0
+        ? `当前分支尚未推送到远端，本地有 ${ov.ahead} 个提交未推送（点击「推送」即可发布）\n上次检查：${syncAgeText}${errNote}\n点击重新检查远端状态`
+        : `当前分支尚未推送到远端（点击「推送」即可发布）\n上次检查：${syncAgeText}${errNote}\n点击重新检查远端状态`;
+  } else if (ov.ahead > 0 && ov.behind > 0) {
+    syncPill.textContent = `↑${ov.ahead} · ↓${ov.behind}`;
+    syncPill.classList.add('is-diverged');
+    syncPill.title = `对比 ${refLabel}：待推送 ${ov.ahead} 个提交，落后远端 ${ov.behind} 个提交\n上次检查：${syncAgeText}${errNote}\n点击立即检查远端更新`;
+  } else if (ov.ahead > 0) {
+    syncPill.textContent = `↑${ov.ahead} 待推送`;
+    syncPill.classList.add('is-ahead');
+    syncPill.title = `对比 ${refLabel}：本地有 ${ov.ahead} 个提交尚未推送到远端\n上次检查：${syncAgeText}${errNote}\n点击立即检查远端更新`;
+  } else if (ov.behind > 0) {
+    syncPill.textContent = `↓${ov.behind} 落后`;
+    syncPill.classList.add('is-behind');
+    syncPill.title = `对比 ${refLabel}：落后远端 ${ov.behind} 个提交，建议先拉取最新代码\n上次检查：${syncAgeText}${errNote}\n点击立即检查远端更新`;
+  } else {
+    syncPill.textContent = isSyncing ? '检查远端…' : '✓ 已同步';
+    syncPill.classList.add('is-synced');
+    syncPill.title = `与 ${refLabel || '远端'} 保持同步\n上次检查：${syncAgeText}${errNote}\n点击立即检查远端更新`;
+  }
+  syncPill.classList.remove('hidden');
+
+  // Update Pull / Push button count badges (stay visible even in narrow sidebar)
+  if (ov.behind > 0) {
+    pullBadge.textContent = `↓${ov.behind}`;
+    pullBadge.classList.remove('hidden');
+    btnPull.classList.add('has-pending-pull');
+    btnPull.title = `落后远端 ${ov.behind} 个提交，点击拉取最新代码`;
+  } else {
+    pullBadge.textContent = '';
+    pullBadge.classList.add('hidden');
+    btnPull.classList.remove('has-pending-pull');
+    btnPull.title = '从远程拉取最新代码';
+  }
+
+  if (ov.ahead > 0) {
+    pushBadge.textContent = `↑${ov.ahead}`;
+    pushBadge.classList.remove('hidden');
+    btnPush.classList.add('has-pending-push');
+    btnPush.title =
+      status === 'unpublished'
+        ? `当前分支尚未发布，有 ${ov.ahead} 个提交待推送，点击推送到远端`
+        : `有 ${ov.ahead} 个本地提交尚未推送，点击推送到远端`;
+  } else if (status === 'unpublished') {
+    pushBadge.textContent = '新';
+    pushBadge.classList.remove('hidden');
+    btnPush.classList.add('has-pending-push');
+    btnPush.title = '当前为仅本地分支，点击发布并推送到远端';
+  } else {
+    pushBadge.textContent = '';
+    pushBadge.classList.add('hidden');
+    btnPush.classList.remove('has-pending-push');
+    btnPush.title = '推送当前分支到远程';
+  }
+}
+
+async function syncRemoteStatus(repoRoot: string, opts?: { force?: boolean; notify?: boolean }) {
+  if (!repoRoot) return;
+  if (remoteSyncInFlightRepo === repoRoot && !opts?.force) return;
+  const currentOv = state.overview;
+  if (currentOv && currentOv.repoRoot === repoRoot && currentOv.upstreamStatus === 'no-remote') {
+    if (opts?.notify) showToast('当前仓库未配置远程仓库', true);
+    return;
+  }
+  if (
+    !opts?.force &&
+    currentOv &&
+    currentOv.repoRoot === repoRoot &&
+    currentOv.lastFetchedAt &&
+    Date.now() - currentOv.lastFetchedAt < 55_000
+  ) {
+    return;
+  }
+
+  const reqId = repoSwitchReqSeq;
+  remoteSyncInFlightRepo = repoRoot;
+  if (state.overview && state.overview.repoRoot === repoRoot) {
+    renderSyncControls(state.overview);
+  }
+
+  try {
+    const res = await callServerRaw(
+      'app_sync_remote_status',
+      { repoPath: repoRoot, force: Boolean(opts?.force), bypassProxy },
+      { silentError: !opts?.notify },
+    );
+    if (reqId !== repoSwitchReqSeq || state.overview?.repoRoot !== repoRoot) return;
+    if (res && !res.__error && res.overview) {
+      const prevOv = state.overview;
+      const nextOv = res.overview as unknown as RepoOverview;
+      const syncChanged =
+        !prevOv ||
+        prevOv.ahead !== nextOv.ahead ||
+        prevOv.behind !== nextOv.behind ||
+        prevOv.upstream !== nextOv.upstream ||
+        prevOv.upstreamStatus !== nextOv.upstreamStatus;
+      renderOverview(res as unknown as InitialSnapshot, { silent: true, skipAutoSync: true });
+      if (syncChanged || res.fetched) {
+        refsLoadedForRepo = '';
+        if (branchPopoverOpen) void loadRefs();
+        if (activeTab === 'refs') void loadRefs();
+        if (syncChanged && activeTab === 'graph') {
+          graphLoadedForRepo = '';
+          void loadCommitGraph(false);
+        }
+      }
+      if (opts?.notify) {
+        const errMsg = typeof res.syncError === 'string' ? res.syncError : '';
+        if (errMsg) {
+          showToast(`远端检查失败：${errMsg}`, true);
+        } else if (nextOv.ahead > 0 || nextOv.behind > 0) {
+          const parts: string[] = [];
+          if (nextOv.ahead > 0) parts.push(`待推送 ${nextOv.ahead}`);
+          if (nextOv.behind > 0) parts.push(`落后远端 ${nextOv.behind}`);
+          showToast(`远端状态已更新：${parts.join(' · ')}`);
+        } else if (nextOv.upstreamStatus === 'unpublished') {
+          showToast('远端状态已更新：当前为未发布本地分支');
+        } else {
+          showToast('远端状态已更新：当前分支与远端一致');
+        }
+      }
+    }
+  } finally {
+    if (remoteSyncInFlightRepo === repoRoot) {
+      remoteSyncInFlightRepo = '';
+      if (state.overview && state.overview.repoRoot === repoRoot) {
+        renderSyncControls(state.overview);
+      }
+    }
+  }
 }
 
 function updateTopbarAndMergeBanner(ov: RepoOverview) {
   branchNameText.textContent = ov.branch;
-  btnBranchSwitch.title = `当前分支：${ov.branch}${ov.upstream ? `（跟踪 ${ov.upstream}）` : ''} — 点击切换或新建分支`;
+  btnBranchSwitch.title = `当前分支：${ov.branch}${ov.upstream ? `（对比 ${ov.upstream}）` : ''} — 点击切换或新建分支`;
   btnCopyBranch.title = `复制当前分支名：${ov.branch}`;
   branchControl.classList.remove('hidden');
 
-  if (ov.ahead || ov.behind) {
-    const syncParts: string[] = [];
-    if (ov.ahead) syncParts.push(`↑${ov.ahead} 待推送`);
-    if (ov.behind) syncParts.push(`↓${ov.behind} 待拉取`);
-    syncPill.textContent = syncParts.join(' · ');
-    syncPill.title = `领先远程 ${ov.ahead} 个提交，落后远程 ${ov.behind} 个提交`;
-    syncPill.classList.remove('hidden');
-  } else {
-    syncPill.classList.add('hidden');
-  }
+  renderSyncControls(ov);
   changesBadge.textContent = String(ov.changes.length);
   changesBadge.classList.toggle('zero', ov.changes.length === 0);
   const hasAnyChanges = ov.changes.length > 0;
@@ -1084,7 +1298,7 @@ function updateTopbarAndMergeBanner(ov: RepoOverview) {
   }
 }
 
-function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
+function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean; skipAutoSync?: boolean }) {
   const prevSig = overviewSignature(state.overview);
   state = snap;
 
@@ -1118,6 +1332,10 @@ function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
     branchControl.classList.add('hidden');
     closeBranchPopover();
     syncPill.classList.add('hidden');
+    pullBadge.classList.add('hidden');
+    pushBadge.classList.add('hidden');
+    btnPull.classList.remove('has-pending-pull');
+    btnPush.classList.remove('has-pending-push');
     mergeStateBar.classList.add('hidden');
     changesBadge.textContent = '0';
     changesBadge.classList.add('zero');
@@ -1140,6 +1358,10 @@ function renderOverview(snap: InitialSnapshot, opts?: { silent?: boolean }) {
   }
 
   if (snap.notice && !opts?.silent) showToast(snap.notice, Boolean(snap.partialError));
+
+  if (!opts?.skipAutoSync && ov.upstreamStatus !== 'no-remote') {
+    void syncRemoteStatus(ov.repoRoot, { force: false });
+  }
 }
 
 async function silentRefreshOverview() {
@@ -3228,7 +3450,8 @@ function createLocalBranchRow(b: LocalBranchItem, data: RefsPayload): HTMLElemen
   row.className = `row-item ref-row ${b.current ? 'selected' : ''}`;
   const curBadge = b.current ? '<span class="ref-badge ref-head">当前</span>' : '';
   const mergedBadge = !b.current && b.merged ? '<span class="merged-badge" title="该分支提交已合入当前分支">已合并</span>' : '';
-  row.innerHTML = `<div class="ref-row-head"><div class="ref-row-title">${curBadge}${mergedBadge}<span class="ref-branch-name truncate" title="${escapeHtml(
+  const syncBadges = buildBranchSyncBadgesHtml(b);
+  row.innerHTML = `<div class="ref-row-head"><div class="ref-row-title">${curBadge}${mergedBadge}${syncBadges}<span class="ref-branch-name truncate" title="${escapeHtml(
     b.name,
   )}">${escapeHtml(b.name)}</span></div><div class="ref-row-meta"><span class="graph-sha">${b.shortSha}</span><span class="ref-rel-time">${escapeHtml(
     b.relativeDate,
@@ -3832,7 +4055,10 @@ async function runGitAction(action: string, target?: string, message?: string, e
     ...(extra || {}),
   });
   if (!res) return;
-  if (res.overview !== undefined) renderOverview(res as unknown as InitialSnapshot);
+  if (res.overview !== undefined) {
+    const shouldAutoSync = ['checkout', 'stash_checkout', 'create_branch', 'create_branch_at'].includes(action);
+    renderOverview(res as unknown as InitialSnapshot, { skipAutoSync: !shouldAutoSync });
+  }
   else if (res.partialError) showToast(String(res.warning || res.notice || res.partialError), true);
   if (res.refs) renderRefs(res.refs as RefsPayload);
   if (branchPopoverOpen) renderBranchPopoverList();
@@ -3868,6 +4094,8 @@ async function runGitAction(action: string, target?: string, message?: string, e
       'reset_hard',
       'abort_conflict',
       'pull',
+      'push',
+      'fetch',
       'create_tag',
       'create_tag_at',
     ].includes(action)
@@ -3931,9 +4159,12 @@ btnRefreshEl.addEventListener('click', async () => {
   dirEntriesCache.clear();
   const data = await callServer('app_get_overview', { repoPath: state.overview?.repoRoot });
   if (data) {
-    renderOverview(data as unknown as InitialSnapshot);
+    renderOverview(data as unknown as InitialSnapshot, { skipAutoSync: true });
     switchTab(activeTab);
-    showToast('仓库状态已刷新');
+    showToast('仓库状态已刷新，正在后台同步远端…');
+    if (state.overview?.repoRoot) {
+      void syncRemoteStatus(state.overview.repoRoot, { force: true, notify: false });
+    }
   }
 });
 
@@ -4529,9 +4760,14 @@ btnPreCommitAi.addEventListener('click', async () => {
 });
 
 // Topbar git actions
-el<HTMLButtonElement>('btnPull').addEventListener('click', () => void runGitAction('pull'));
-el<HTMLButtonElement>('btnPush').addEventListener('click', () => void runGitAction('push'));
+btnPull.addEventListener('click', () => void runGitAction('pull'));
+btnPush.addEventListener('click', () => void runGitAction('push'));
 el<HTMLButtonElement>('btnFetch').addEventListener('click', () => void runGitAction('fetch'));
+syncPill.addEventListener('click', () => {
+  const root = state.overview?.repoRoot;
+  if (!root) return;
+  void syncRemoteStatus(root, { force: true, notify: true });
+});
 
 btnBypassProxy.addEventListener('click', async () => {
   const next = !bypassProxy;

@@ -460,16 +460,179 @@ function getDiscoveredRepos(
   return { repos, activeRepo };
 }
 
+type UpstreamStatus =
+  | 'tracked'
+  | 'matched-remote'
+  | 'unpublished'
+  | 'gone'
+  | 'no-remote'
+  | 'detached'
+  | 'unborn';
+
+interface RemoteSyncCacheEntry {
+  lastSuccessAt: number;
+  lastAttemptAt: number;
+  lastError?: string;
+  inFlight?: Promise<{ fetched: boolean; skipped?: boolean; error?: string; lastFetchedAt: number }>;
+}
+
+const REMOTE_SYNC_TTL_MS = 60_000;
+const REMOTE_SYNC_RETRY_BACKOFF_MS = 20_000;
+const remoteSyncCache = new Map<string, RemoteSyncCacheEntry>();
+
+function getFetchHeadMtimeMs(repoRoot: string): number {
+  try {
+    const dotGit = path.join(repoRoot, '.git');
+    let gitDir = dotGit;
+    if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
+      const text = fs.readFileSync(dotGit, 'utf8');
+      const m = text.match(/gitdir:\s*(.+)/i);
+      if (m) gitDir = path.resolve(repoRoot, m[1].trim());
+    }
+    const fetchHead = path.join(gitDir, 'FETCH_HEAD');
+    if (fs.existsSync(fetchHead)) {
+      return Math.floor(fs.statSync(fetchHead).mtimeMs);
+    }
+  } catch {
+    // Ignore filesystem errors on unusual git layouts
+  }
+  return 0;
+}
+
+function getRepoLastFetchedAt(repoRoot: string): number {
+  const key = path.resolve(repoRoot);
+  const cached = remoteSyncCache.get(key)?.lastSuccessAt || 0;
+  const disk = getFetchHeadMtimeMs(repoRoot);
+  return Math.max(cached, disk);
+}
+
+function markRepoFetched(repoRoot: string): void {
+  const key = path.resolve(repoRoot);
+  const now = Date.now();
+  const prev = remoteSyncCache.get(key);
+  remoteSyncCache.set(key, {
+    lastSuccessAt: now,
+    lastAttemptAt: now,
+    lastError: undefined,
+    inFlight: prev?.inFlight,
+  });
+}
+
+async function listRemotes(repoRoot: string): Promise<string[]> {
+  const raw = await runGit(repoRoot, ['remote']).catch(() => '');
+  return raw
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+async function syncRemoteStatusForRepo(
+  repoRoot: string,
+  opts?: { force?: boolean; bypassProxy?: boolean },
+): Promise<{ fetched: boolean; skipped?: boolean; error?: string; lastFetchedAt: number }> {
+  const key = path.resolve(repoRoot);
+  const existing = remoteSyncCache.get(key);
+  if (existing?.inFlight) {
+    return existing.inFlight;
+  }
+
+  const now = Date.now();
+  const lastSuccessAt = getRepoLastFetchedAt(repoRoot);
+  if (!opts?.force) {
+    if (lastSuccessAt > 0 && now - lastSuccessAt < REMOTE_SYNC_TTL_MS) {
+      return { fetched: false, skipped: true, lastFetchedAt: lastSuccessAt };
+    }
+    if (existing?.lastError && now - existing.lastAttemptAt < REMOTE_SYNC_RETRY_BACKOFF_MS) {
+      return { fetched: false, skipped: true, error: existing.lastError, lastFetchedAt: lastSuccessAt };
+    }
+  }
+
+  const task = (async () => {
+    const remotes = await listRemotes(repoRoot);
+    if (remotes.length === 0) {
+      return { fetched: false, skipped: true, lastFetchedAt: getRepoLastFetchedAt(repoRoot) };
+    }
+
+    let targetRemote = remotes.includes('origin') ? 'origin' : remotes[0];
+    try {
+      const curBranch = (await runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+      if (curBranch && curBranch !== 'HEAD') {
+        const cfgRemote = (await runGit(repoRoot, ['config', '--get', `branch.${curBranch}.remote`])).trim();
+        if (cfgRemote && remotes.includes(cfgRemote)) {
+          targetRemote = cfgRemote;
+        }
+      }
+    } catch {
+      // Fallback to origin / first remote
+    }
+
+    const prefBypass = opts?.bypassProxy ?? getGitPrefs().bypassProxy;
+    const isPrivateRemote = await detectPrivateRemote(repoRoot);
+    const effectiveBypass = Boolean(prefBypass || isPrivateRemote);
+
+    try {
+      await runGit(repoRoot, ['fetch', '--no-tags', '--prune', targetRemote], {
+        network: true,
+        bypassProxy: effectiveBypass,
+        timeoutMs: 15_000,
+      });
+      const ts = Date.now();
+      remoteSyncCache.set(key, {
+        lastSuccessAt: ts,
+        lastAttemptAt: ts,
+        lastError: undefined,
+      });
+      return { fetched: true, lastFetchedAt: ts };
+    } catch (err) {
+      const e = err as { stderr?: string; stdout?: string; message?: string };
+      const rawMsg = (e.stderr || e.stdout || e.message || String(err)).trim();
+      const localizedErr = localizeGitError(rawMsg, { bypassProxy: effectiveBypass });
+      const prevSuccess = getRepoLastFetchedAt(repoRoot);
+      remoteSyncCache.set(key, {
+        lastSuccessAt: prevSuccess,
+        lastAttemptAt: Date.now(),
+        lastError: localizedErr,
+      });
+      return { fetched: false, error: localizedErr, lastFetchedAt: prevSuccess };
+    }
+  })();
+
+  remoteSyncCache.set(key, {
+    lastSuccessAt,
+    lastAttemptAt: now,
+    lastError: existing?.lastError,
+    inFlight: task,
+  });
+
+  try {
+    return await task;
+  } finally {
+    const latest = remoteSyncCache.get(key);
+    if (latest && latest.inFlight === task) {
+      delete latest.inFlight;
+    }
+  }
+}
+
 async function getRepoOverview(repoRoot: string) {
-  const [statusOut, mergeState, remoteUrlRaw] = await Promise.all([
+  const [statusOut, mergeState, remotes] = await Promise.all([
     runGit(repoRoot, ['status', '--porcelain=v1', '-z', '--branch', '-uall']),
     detectMergeState(repoRoot),
-    runGit(repoRoot, ['remote', 'get-url', 'origin']).catch(() => ''),
+    listRemotes(repoRoot),
   ]);
+  const primaryRemote = remotes.includes('origin') ? 'origin' : remotes[0] || '';
+  const remoteUrlRaw = primaryRemote
+    ? await runGit(repoRoot, ['remote', 'get-url', primaryRemote]).catch(() => '')
+    : '';
   const tokens = statusOut.split('\0');
 
   let branch = 'HEAD';
   let upstream = '';
+  let upstreamExplicit = false;
+  let upstreamStatus: UpstreamStatus = 'tracked';
+  let isUnborn = false;
+  let isDetached = false;
+  let isGone = false;
   let ahead = 0;
   let behind = 0;
   const changes: GitFileChange[] = [];
@@ -481,23 +644,29 @@ async function getRepoOverview(repoRoot: string) {
       const header = token.slice(3);
       const bracketMatch = header.match(/\s+\[([^\]]+)\]$/);
       if (bracketMatch) {
-        const am = bracketMatch[1].match(/ahead (\d+)/);
-        const bhm = bracketMatch[1].match(/behind (\d+)/);
+        const bracket = bracketMatch[1];
+        const am = bracket.match(/ahead (\d+)/);
+        const bhm = bracket.match(/behind (\d+)/);
         if (am) ahead = Number(am[1]);
         if (bhm) behind = Number(bhm[1]);
+        if (/\bgone\b/.test(bracket)) isGone = true;
       }
       const branchPart = header.replace(/\s+\[[^\]]*\]$/, '').trim();
       if (branchPart.startsWith('No commits yet on ')) {
         branch = branchPart.slice('No commits yet on '.length).trim();
+        isUnborn = true;
       } else if (branchPart.startsWith('Initial commit on ')) {
         branch = branchPart.slice('Initial commit on '.length).trim();
+        isUnborn = true;
       } else if (branchPart.startsWith('HEAD (no branch)')) {
         branch = '游离提交 (HEAD)';
+        isDetached = true;
       } else {
         const dotsIdx = branchPart.indexOf('...');
         if (dotsIdx >= 0) {
           branch = branchPart.slice(0, dotsIdx);
           upstream = branchPart.slice(dotsIdx + 3);
+          upstreamExplicit = true;
         } else if (branchPart) {
           branch = branchPart;
         }
@@ -529,15 +698,62 @@ async function getRepoOverview(repoRoot: string) {
     });
   }
 
+  // Resolve accurate ahead / behind even when upstream tracking is unset or gone
+  if (isUnborn) {
+    upstreamStatus = 'unborn';
+  } else if (isDetached) {
+    upstreamStatus = 'detached';
+  } else if (isGone) {
+    upstreamStatus = 'gone';
+    if (ahead === 0) {
+      const unpushedRaw = await runGit(repoRoot, ['rev-list', '--count', 'HEAD', '--not', '--remotes']).catch(() => '0');
+      ahead = Number(unpushedRaw.trim()) || 0;
+    }
+  } else if (upstreamExplicit && upstream) {
+    upstreamStatus = 'tracked';
+  } else if (!primaryRemote) {
+    upstreamStatus = 'no-remote';
+  } else {
+    // No explicit upstream configured: check if <remote>/<branch> exists locally in refs/remotes
+    const candidateRef = `refs/remotes/${primaryRemote}/${branch}`;
+    const hasMatchingRemote = await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', candidateRef])
+      .then((s) => Boolean(s.trim()))
+      .catch(() => false);
+    if (hasMatchingRemote) {
+      const lrRaw = await runGit(repoRoot, ['rev-list', '--left-right', '--count', `HEAD...${candidateRef}`]).catch(
+        () => '',
+      );
+      const parts = lrRaw.trim().split(/\s+/);
+      if (parts.length >= 2) {
+        ahead = Number(parts[0]) || 0;
+        behind = Number(parts[1]) || 0;
+      }
+      upstream = `${primaryRemote}/${branch}`;
+      upstreamExplicit = false;
+      upstreamStatus = 'matched-remote';
+    } else {
+      // Local-only branch not yet published to remote: count commits not yet on any remote ref
+      const unpushedRaw = await runGit(repoRoot, ['rev-list', '--count', 'HEAD', '--not', '--remotes']).catch(() => '0');
+      ahead = Number(unpushedRaw.trim()) || 0;
+      behind = 0;
+      upstreamStatus = 'unpublished';
+    }
+  }
+
   const remoteUrl = remoteUrlRaw.trim();
+  const cacheEntry = remoteSyncCache.get(path.resolve(repoRoot));
 
   return {
     repoRoot,
     repoName: path.basename(repoRoot),
     branch,
     upstream,
+    upstreamExplicit,
+    upstreamStatus,
     ahead,
     behind,
+    lastFetchedAt: getRepoLastFetchedAt(repoRoot),
+    syncError: cacheEntry?.lastError || '',
     remoteUrl,
     mergeState,
     changes,
@@ -1245,7 +1461,7 @@ async function getBranchesTagsStashes(repoRoot: string) {
     runGit(repoRoot, [
       'for-each-ref',
       '--sort=-committerdate',
-      `--format=%(refname)${sep}%(refname:short)${sep}%(objectname:short)${sep}%(committerdate:unix)${sep}%(HEAD)${sep}%(subject)`,
+      `--format=%(refname)${sep}%(refname:short)${sep}%(objectname:short)${sep}%(committerdate:unix)${sep}%(HEAD)${sep}%(upstream:short)${sep}%(upstream:track)${sep}%(subject)`,
       'refs/heads',
       'refs/remotes',
     ]).catch(() => ''),
@@ -1275,6 +1491,11 @@ async function getBranchesTagsStashes(repoRoot: string) {
     relativeDate: string;
     subject: string;
     merged: boolean;
+    upstream: string;
+    ahead: number;
+    behind: number;
+    upstreamGone: boolean;
+    unpublished: boolean;
   }> = [];
 
   const remoteBranches: Array<{
@@ -1288,12 +1509,16 @@ async function getBranchesTagsStashes(repoRoot: string) {
 
   for (const line of refsRaw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const [fullRef, shortName, shortSha, tsRaw, headMark, ...subjParts] = line.split(sep);
+    const [fullRef, shortName, shortSha, tsRaw, headMark, upstreamShort, upstreamTrack, ...subjParts] = line.split(sep);
     if (!fullRef || fullRef.endsWith('/HEAD')) continue;
     const ts = Number(tsRaw) || 0;
     const subject = subjParts.join(sep);
 
     if (fullRef.startsWith('refs/heads/')) {
+      const track = upstreamTrack || '';
+      const am = track.match(/ahead (\d+)/);
+      const bhm = track.match(/behind (\d+)/);
+      const upstreamGone = /\bgone\b/.test(track);
       localBranches.push({
         current: headMark === '*',
         name: shortName,
@@ -1302,6 +1527,11 @@ async function getBranchesTagsStashes(repoRoot: string) {
         relativeDate: formatRelativeTime(ts),
         subject,
         merged: mergedSet.has(shortName),
+        upstream: (upstreamShort || '').trim(),
+        ahead: am ? Number(am[1]) : 0,
+        behind: bhm ? Number(bhm[1]) : 0,
+        upstreamGone,
+        unpublished: false,
       });
     } else if (fullRef.startsWith('refs/remotes/')) {
       const slashIdx = shortName.indexOf('/');
@@ -1313,6 +1543,46 @@ async function getBranchesTagsStashes(repoRoot: string) {
         relativeDate: formatRelativeTime(ts),
         subject,
       });
+    }
+  }
+
+  // Enrich local branches without explicit upstream (match origin/<name> or mark unpublished)
+  if (remoteBranches.length > 0) {
+    const remoteByShort = new Map<string, string>();
+    for (const rb of remoteBranches) {
+      if (!remoteByShort.has(rb.shortName) || rb.name.startsWith('origin/')) {
+        remoteByShort.set(rb.shortName, rb.name);
+      }
+    }
+    const unmatchedWithRemote: Array<{ item: (typeof localBranches)[number]; remoteRef: string }> = [];
+    for (const lb of localBranches) {
+      if (lb.upstream) continue;
+      const matched = remoteByShort.get(lb.name);
+      if (matched) {
+        lb.upstream = matched;
+        if (unmatchedWithRemote.length < 15) {
+          unmatchedWithRemote.push({ item: lb, remoteRef: matched });
+        }
+      } else {
+        lb.unpublished = true;
+      }
+    }
+    if (unmatchedWithRemote.length > 0) {
+      await Promise.all(
+        unmatchedWithRemote.map(async ({ item, remoteRef }) => {
+          const lrRaw = await runGit(repoRoot, [
+            'rev-list',
+            '--left-right',
+            '--count',
+            `refs/heads/${item.name}...refs/remotes/${remoteRef}`,
+          ]).catch(() => '');
+          const parts = lrRaw.trim().split(/\s+/);
+          if (parts.length >= 2) {
+            item.ahead = Number(parts[0]) || 0;
+            item.behind = Number(parts[1]) || 0;
+          }
+        }),
+      );
     }
   }
 
@@ -1596,6 +1866,40 @@ server.registerTool(
       remember: Boolean(persist),
     });
     return { content: [{ type: 'text', text: '完成' }], structuredContent: snap };
+  },
+);
+
+server.registerTool(
+  'app_sync_remote_status',
+  {
+    title: '后台同步远端提交状态',
+    inputSchema: {
+      repoPath: z.string(),
+      force: z.boolean().optional(),
+      bypassProxy: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, force, bypassProxy }) => {
+    try {
+      const syncRes = await syncRemoteStatusForRepo(repoPath, {
+        force: Boolean(force),
+        bypassProxy,
+      });
+      const snap = await buildInitialSnapshot(repoPath, undefined, { remember: false });
+      return {
+        content: [{ type: 'text', text: syncRes.fetched ? 'fetched' : syncRes.error ? 'error' : 'cached' }],
+        structuredContent: {
+          ...snap,
+          fetched: syncRes.fetched,
+          skipped: Boolean(syncRes.skipped),
+          syncError: syncRes.error || '',
+          lastFetchedAt: syncRes.lastFetchedAt,
+        },
+      };
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: formatErrorMessage(err) }] };
+    }
   },
 );
 
@@ -2114,6 +2418,7 @@ server.registerTool(
           if (action === 'commit_push') {
             try {
               await pushWithUpstreamFallback(repoPath, { bypassProxy: effectiveBypass });
+              markRepoFetched(repoPath);
               info = `已提交并推送到远程仓库${proxySuffix}`;
             } catch (pushErr) {
               const pe = pushErr as { stderr?: string; stdout?: string; message?: string };
@@ -2130,16 +2435,19 @@ server.registerTool(
         }
         case 'pull': {
           const pullOut = await runGit(repoPath, ['pull'], { network: true, bypassProxy: effectiveBypass });
+          markRepoFetched(repoPath);
           info = `${localizePullOutput(pullOut)}${proxySuffix}`;
           break;
         }
         case 'push': {
           await pushWithUpstreamFallback(repoPath, { bypassProxy: effectiveBypass });
+          markRepoFetched(repoPath);
           info = `已推送到远程仓库${proxySuffix}`;
           break;
         }
         case 'fetch':
           await runGit(repoPath, ['fetch', '--all', '--prune'], { network: true, bypassProxy: effectiveBypass });
+          markRepoFetched(repoPath);
           info = `已同步远程分支与标签信息${proxySuffix}`;
           break;
         case 'checkout':

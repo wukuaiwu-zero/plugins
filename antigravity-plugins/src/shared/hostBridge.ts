@@ -21,7 +21,7 @@ export interface HostContextLike {
 }
 
 export interface HostBridge {
-  readonly mode: 'vscode' | 'mcp-app';
+  readonly mode: 'vscode' | 'dsh' | 'mcp-app';
   connect(): Promise<void>;
   getHostContext(): HostContextLike | undefined;
   canSendMessage(): boolean;
@@ -32,8 +32,11 @@ export interface HostBridge {
   setOnHostContextChanged(cb: (ctx: HostContextLike) => void): void;
 }
 
-interface VsCodeWebviewApi {
+interface MessageChannelLike {
   postMessage(message: unknown): void;
+}
+
+interface VsCodeWebviewApi extends MessageChannelLike {
   getState(): unknown;
   setState(state: unknown): void;
 }
@@ -41,6 +44,7 @@ interface VsCodeWebviewApi {
 declare global {
   interface Window {
     acquireVsCodeApi?: () => VsCodeWebviewApi;
+    __WAVE_PARENT_BRIDGE__?: boolean;
   }
 }
 
@@ -54,7 +58,10 @@ function toFileUri(absPath: string): string {
   return `file://${encoded}`;
 }
 
-function createVsCodeBridge(vscode: VsCodeWebviewApi): HostBridge {
+function createMessageBridge(
+  channel: MessageChannelLike,
+  mode: 'vscode' | 'dsh',
+): HostBridge {
   let reqCounter = 0;
   let hostCtx: HostContextLike | undefined;
   let sendMessageSupported = false;
@@ -142,12 +149,12 @@ function createVsCodeBridge(vscode: VsCodeWebviewApi): HostBridge {
         reject,
         timer,
       });
-      vscode.postMessage({ ...payload, id });
+      channel.postMessage({ ...payload, id });
     });
   };
 
   return {
-    mode: 'vscode',
+    mode,
     async connect() {
       if (readySettled) return;
       await new Promise<void>((resolve) => {
@@ -162,7 +169,7 @@ function createVsCodeBridge(vscode: VsCodeWebviewApi): HostBridge {
           window.clearTimeout(timer);
           resolve();
         };
-        vscode.postMessage({ type: 'wave:ready' });
+        channel.postMessage({ type: 'wave:ready' });
       });
     },
     getHostContext() {
@@ -274,7 +281,22 @@ export function createHostBridge(appInfo: { name: string; version: string }): Ho
     if (!cachedVsCodeApi) {
       cachedVsCodeApi = window.acquireVsCodeApi();
     }
-    return createVsCodeBridge(cachedVsCodeApi);
+    return createMessageBridge(cachedVsCodeApi, 'vscode');
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.__WAVE_PARENT_BRIDGE__ === true &&
+    window.parent &&
+    window.parent !== window
+  ) {
+    return createMessageBridge(
+      {
+        postMessage(message: unknown) {
+          window.parent.postMessage(message, '*');
+        },
+      },
+      'dsh',
+    );
   }
   return createMcpAppBridge(appInfo);
 }

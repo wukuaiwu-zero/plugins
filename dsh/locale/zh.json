@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WaveIDE（UniApp 与 GitLess）",
+    "description": "在 DeepSeek Harness 右侧栏提供 Wave UniApp（免开 HBuilderX 编译 H5 预览、WGT 热更打包、微信小程序编译与通用项目运行器）与 Wave GitLess（可视化分支图谱、并排 Diff、Hunk 级局部暂存、Blame、分支对比与冲突解决）双面板。启用后，点击右侧栏「+」新建标签页即可打开 Wave UniApp 或 Wave GitLess，并自动联动当前会话工作区与明暗主题。"
+  }
+}

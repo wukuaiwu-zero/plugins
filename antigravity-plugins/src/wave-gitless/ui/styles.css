@@ -509,7 +509,7 @@ html, body {
 
 /* Compact icon-only sync labels when panel is narrow so topbar stays on a single row */
 @container (max-width: 780px) {
-  .sync-group .tool-btn span {
+  .sync-group .tool-btn .tool-btn-label {
     display: none;
   }
   .sync-group .tool-btn {
@@ -602,6 +602,36 @@ html, body {
 .sync-group .tool-btn:hover {
   background: var(--hover-bg);
   color: var(--fg);
+}
+.sync-group .tool-btn.has-pending-pull {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.sync-group .tool-btn.has-pending-push {
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+.sync-btn-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 4.5px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.sync-btn-badge.pull {
+  background: var(--amber);
+  color: #ffffff;
+}
+.sync-btn-badge.push {
+  background: var(--blue);
+  color: #ffffff;
 }
 
 .tool-btn, .icon-btn {
@@ -835,11 +865,102 @@ html, body {
   background: var(--amber, #d97706);
 }
 .pill.sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   background: var(--bg-2);
   color: var(--fg-2);
   border: 1px solid var(--border);
   font-family: var(--mono);
   font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s, border-color 0.14s, opacity 0.14s;
+}
+.pill.sync:hover {
+  border-color: var(--border-strong);
+  filter: brightness(0.97);
+}
+.pill.sync.is-synced {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: var(--green-border);
+}
+.pill.sync.is-ahead {
+  background: var(--blue-soft);
+  color: var(--blue);
+  border-color: var(--blue-border);
+}
+.pill.sync.is-behind,
+.pill.sync.is-diverged {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: var(--amber-border);
+}
+.pill.sync.is-unpublished {
+  background: var(--purple-soft);
+  color: var(--purple);
+  border-color: var(--purple-border);
+}
+.pill.sync.is-gone {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: var(--red-border);
+}
+.pill.sync.is-muted {
+  background: var(--neutral-bg);
+  color: var(--neutral-fg);
+  border-color: var(--neutral-border);
+}
+.pill.sync.is-syncing::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  animation: syncPulse 0.9s ease-in-out infinite;
+}
+@keyframes syncPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+/* Compact per-branch ahead/behind/unpublished badges */
+.branch-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.5px 5px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.branch-sync-badge.ahead {
+  background: var(--blue-soft);
+  color: var(--blue);
+  border: 1px solid var(--blue-border);
+}
+.branch-sync-badge.behind {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid var(--amber-border);
+}
+.branch-sync-badge.unpublished {
+  background: var(--purple-soft);
+  color: var(--purple);
+  border: 1px solid var(--purple-border);
+}
+.branch-sync-badge.gone {
+  background: var(--red-soft);
+  color: var(--red);
+  border: 1px solid var(--red-border);
 }
 
 /* Navigation tabs */

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WaveIDE (UniApp & GitLess)",
+    "description": "Adds Wave UniApp (H5 preview without HBuilderX, WGT hot-update packaging, WeChat Mini Program build, and universal project runner) and Wave GitLess (visual commit graph, side-by-side diff, hunk-level staging, blame, branch compare, and conflict resolution) as right-sidebar tabs in DeepSeek Harness. Open either tab from the right sidebar's new-tab guide; both sync automatically with the active session workspace and theme."
+  }
+}

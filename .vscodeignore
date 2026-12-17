@@ -2,6 +2,7 @@
 .vscode-test/**
 antigravity-plugins/**
 docs/**
+dsh/**
 src/**
 .gitignore
 tsconfig.json
