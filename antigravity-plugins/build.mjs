@@ -180,3 +180,15 @@ if (shouldBuild('wave-gitless')) {
     pluginMetaDir: path.join(ROOT, 'plugins/wave-gitless'),
   });
 }
+
+if (shouldBuild('wave-ops')) {
+  await buildPlugin({
+    pluginName: 'wave-ops',
+    serverEntry: path.join(ROOT, 'src/wave-ops/server.ts'),
+    uiEntry: path.join(ROOT, 'src/wave-ops/ui/app.ts'),
+    uiCssPath: path.join(ROOT, 'src/wave-ops/ui/styles.css'),
+    uiBodyPath: path.join(ROOT, 'src/wave-ops/ui/body.html'),
+    uiTitle: 'Wave Ops',
+    pluginMetaDir: path.join(ROOT, 'plugins/wave-ops'),
+  });
+}

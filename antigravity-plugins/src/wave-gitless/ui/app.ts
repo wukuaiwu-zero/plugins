@@ -5,6 +5,7 @@ import {
 } from '../../shared/hostBridge';
 import { computeCommitGraph, renderCommitGraphSvg } from './graph';
 import { renderParsedDiff } from './diffView';
+import { createCodeFindController } from './codeFind';
 
 interface GitFileChange {
   path: string;
@@ -468,6 +469,22 @@ const confirmModalExtra = el<HTMLElement>('confirmModalExtra');
 const btnConfirmCancel = el<HTMLButtonElement>('btnConfirmCancel');
 const btnConfirmOk = el<HTMLButtonElement>('btnConfirmOk');
 
+// 代码区查找浮动条与触发按钮
+const btnFindCommitDiff = el<HTMLButtonElement>('btnFindCommitDiff');
+const btnFindTreeCode = el<HTMLButtonElement>('btnFindTreeCode');
+const btnFindWorkingDiff = el<HTMLButtonElement>('btnFindWorkingDiff');
+const btnFindCompareDiff = el<HTMLButtonElement>('btnFindCompareDiff');
+const codeFindWidget = el<HTMLElement>('codeFindWidget');
+const codeFindInputBox = el<HTMLElement>('codeFindInputBox');
+const codeFindInput = el<HTMLInputElement>('codeFindInput');
+const codeFindCount = el<HTMLElement>('codeFindCount');
+const btnCodeFindCase = el<HTMLButtonElement>('btnCodeFindCase');
+const btnCodeFindWord = el<HTMLButtonElement>('btnCodeFindWord');
+const btnCodeFindRegex = el<HTMLButtonElement>('btnCodeFindRegex');
+const btnCodeFindPrev = el<HTMLButtonElement>('btnCodeFindPrev');
+const btnCodeFindNext = el<HTMLButtonElement>('btnCodeFindNext');
+const btnCodeFindClose = el<HTMLButtonElement>('btnCodeFindClose');
+
 const PROTECTED_BRANCH_NAMES = new Set(['master', 'main', 'base', 'develop', 'dev']);
 
 let state: InitialSnapshot = { repos: [], overview: null, initialFile: null };
@@ -493,6 +510,34 @@ let treeFileDiffReqSeq = 0;
 let branchCompareReqSeq = 0;
 let compareFileDiffReqSeq = 0;
 let repoSwitchReqSeq = 0;
+
+function getActiveCodeContainer(): HTMLElement | null {
+  if (!compareDrawer.classList.contains('hidden')) return compareFileDiffView;
+  if (activeTab === 'graph') return commitDiffView;
+  if (activeTab === 'tree') {
+    if (fileViewMode === 'blame') return blameContainer;
+    if (fileViewMode === 'history') return fileHistDiffView;
+    return treeFileDiffView;
+  }
+  if (activeTab === 'changes') return workingDiffView;
+  if (activeTab === 'refs' && !stashDiffBox.classList.contains('hidden')) return stashDiffBox;
+  return null;
+}
+
+const codeFind = createCodeFindController({
+  widget: codeFindWidget,
+  input: codeFindInput,
+  inputBox: codeFindInputBox,
+  countEl: codeFindCount,
+  btnCase: btnCodeFindCase,
+  btnWord: btnCodeFindWord,
+  btnRegex: btnCodeFindRegex,
+  btnPrev: btnCodeFindPrev,
+  btnNext: btnCodeFindNext,
+  btnClose: btnCodeFindClose,
+  getActiveContainer: getActiveCodeContainer,
+  isBlockedByModal: () => !confirmModal.classList.contains('hidden'),
+});
 let branchSearchTimer: number | null = null;
 let graphAdvancedOpen = false;
 let selectedGraphBranch = '';
@@ -802,6 +847,7 @@ function renderDiffInto(
     wrap: diffWrap,
     hunkActions,
   });
+  codeFind.refreshForContainer(container, { autoScroll: false });
 }
 
 function heatClass(unixSeconds: number, isUncommitted: boolean): string {
@@ -878,18 +924,27 @@ async function sendToHostChat(text: string, defaultSuccessMsg: string) {
   }
 }
 
+function formatServerToolError(toolName: string, raw: string): string {
+  if (/tool\s+["'`]?[^"'`\s]+["'`]?\s+not found|not found on mcp server|unknown tool/i.test(raw)) {
+    return `Wave GitLess 后端 MCP 进程还是旧版本（缺少工具 ${toolName}），请在 MCP Servers 设置中重启 wave-gitless_gitless（或在插件管理中禁用再启用 Wave GitLess / 重启 Antigravity）后重试。`;
+  }
+  return raw;
+}
+
 async function callServerRaw(name: string, args: Record<string, unknown>, opts?: { silentError?: boolean }) {
   try {
     const res = await host.callServerTool(name, args);
     if (res.isError) {
-      const msg =
+      const rawMsg =
         res.content?.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text || '仓库操作失败';
+      const msg = formatServerToolError(name, rawMsg);
       if (!opts?.silentError) showToast(msg, true);
       return { __error: msg } as Record<string, unknown>;
     }
     return (res.structuredContent as Record<string, unknown> | undefined) || {};
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = formatServerToolError(name, rawMsg);
     if (!opts?.silentError) showToast(msg, true);
     return { __error: msg } as Record<string, unknown>;
   }
@@ -1473,6 +1528,7 @@ function renderChangesList(changes: GitFileChange[], opts?: { preserveDiff?: boo
       btnOpenWorkingFile.classList.add('hidden');
       btnBlameWorkingFile.classList.add('hidden');
       btnToggleConflictMode.classList.add('hidden');
+      codeFind.refreshForContainer(workingDiffView, { autoScroll: false });
     }
     return;
   }
@@ -1838,6 +1894,7 @@ function renderConflictResolver(data: ConflictsPayload) {
   }
 
   workingDiffView.appendChild(wrap);
+  codeFind.refreshForContainer(workingDiffView, { autoScroll: false });
 }
 
 async function resolveConflictAction(filePath: string, blockIndex: number, resolution: 'ours' | 'theirs' | 'both') {
@@ -3344,6 +3401,9 @@ function setFileViewMode(mode: typeof fileViewMode, skipAutoLoad = false) {
     else if (mode === 'history') void loadFileHistory(selectedTreeFile);
     else void loadTreeFileDiff(selectedTreeFile);
   }
+  if (codeFind.isOpen()) {
+    codeFind.retargetActive({ autoScroll: false });
+  }
 }
 
 function appendHighlightedText(
@@ -3675,6 +3735,7 @@ async function loadFileBlame(filePath: string, focusLine?: number) {
   const lines = (data?.lines as BlameLine[] | undefined) || [];
   if (lines.length === 0) {
     blameContainer.innerHTML = '<div class="empty-hint">该文件暂无追溯记录（可能为二进制文件、空文件或尚未提交）</div>';
+    codeFind.refreshForContainer(blameContainer, { autoScroll: false });
     return;
   }
 
@@ -3731,6 +3792,7 @@ async function loadFileBlame(filePath: string, focusLine?: number) {
     prevSha = l.sha;
   }
   blameContainer.appendChild(frag);
+  codeFind.refreshForContainer(blameContainer, { autoScroll: false });
 
   const pending = pendingBlameFocus;
   if (pending && pending.filePath === filePath) {
@@ -4048,6 +4110,7 @@ function renderRefs(data: RefsPayload) {
 
   stashesList.innerHTML = '';
   stashDiffBox.classList.add('hidden');
+  if (activeTab === 'refs' && codeFind.isOpen()) codeFind.close();
   if (data.stashes.length === 0) {
     stashesList.innerHTML = '<div class="empty-hint">暂无贮藏记录</div>';
   } else {
@@ -4303,6 +4366,7 @@ function populateCompareSelects(refs: RefsPayload) {
 async function openCompareDrawer() {
   const root = state.overview?.repoRoot;
   if (!root) return;
+  codeFind.close();
   compareDrawer.classList.remove('hidden');
   flushDirtyDiffView('compare');
   btnCompareAiReport.classList.toggle('hidden', !canSendMessage);
@@ -4521,6 +4585,7 @@ async function runGitAction(action: string, target?: string, message?: string, e
 }
 
 function switchTab(tab: typeof activeTab) {
+  codeFind.close();
   activeTab = tab;
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === tab));
   (['graph', 'tree', 'changes', 'refs'] as const).forEach((t) => el(`tab-${t}`).classList.toggle('hidden', t !== tab));
@@ -4573,6 +4638,7 @@ btnRefreshEl.addEventListener('click', async () => {
 });
 
 function resetRepoSelections() {
+  codeFind.close();
   graphReqSeq += 1;
   workingDiffReqSeq += 1;
   commitDetailReqSeq += 1;
@@ -5459,6 +5525,11 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+btnFindCommitDiff.addEventListener('click', () => codeFind.open(commitDiffView));
+btnFindTreeCode.addEventListener('click', () => codeFind.open());
+btnFindWorkingDiff.addEventListener('click', () => codeFind.open(workingDiffView));
+btnFindCompareDiff.addEventListener('click', () => codeFind.open(compareFileDiffView));
+
 fileModeBlame.addEventListener('click', () => setFileViewMode('blame'));
 fileModeHistory.addEventListener('click', () => setFileViewMode('history'));
 fileModeDiff.addEventListener('click', () => setFileViewMode('diff'));
@@ -5602,6 +5673,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (branchPopoverOpen) closeBranchPopover();
     if (!confirmModal.classList.contains('hidden')) closeConfirmDialog();
+    else if (codeFind.isOpen()) codeFind.close();
     else if (!compareDrawer.classList.contains('hidden')) compareDrawer.classList.add('hidden');
   }
 });
@@ -5735,9 +5807,15 @@ btnReflogRescueOnly.addEventListener('click', () => void executeReflogRescue(fal
 // Compare Drawer events
 btnOpenCompareDrawer.addEventListener('click', () => void openCompareDrawer());
 btnRefsCompare.addEventListener('click', () => void openCompareDrawer());
-btnCloseCompareDrawer.addEventListener('click', () => compareDrawer.classList.add('hidden'));
+btnCloseCompareDrawer.addEventListener('click', () => {
+  codeFind.close();
+  compareDrawer.classList.add('hidden');
+});
 compareDrawer.addEventListener('click', (e) => {
-  if (e.target === compareDrawer) compareDrawer.classList.add('hidden');
+  if (e.target === compareDrawer) {
+    codeFind.close();
+    compareDrawer.classList.add('hidden');
+  }
 });
 btnCompareSwap.addEventListener('click', () => {
   const tmp = compareBaseSelect.value;

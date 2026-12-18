@@ -1,0 +1,12 @@
+{
+  "name": "wave-ops",
+  "displayName": "Wave Ops",
+  "version": "1.0.0",
+  "description": "面向 SHPMS 双仓（shpms-eplat-web + shpms-app）的发版台账与配权清单面板：支持双仓分支状态矩阵（master/base 合入状态与推送状态）、安全单向批量合入（内网绕代理、严禁 fast-forward 与反向合入、脱敏冲突自动中止、scan.mjs 质检门禁）以及 PC 端 v-has 五列表与 App 端宫格 role 配权清单一键提取导出，完整适配浅色与深色主题。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Wave Ops 面板查看 PC 与 App 双仓近 7 天的分支发版台账",
+    "用 Wave Ops 查询已合入 master 但尚未合入 base 的全部 SHPMS 分支",
+    "用 Wave Ops 提取未合入 base 分支的 PC 端 v-has 按钮权限五列表与 App 端宫格 role 配权清单"
+  ]
+}

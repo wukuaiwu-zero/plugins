@@ -128,6 +128,10 @@
   --heat-2: #3b8e72;
   --heat-3: #5887b4;
   --heat-4: #cbd3dd;
+  --find-match-bg: rgba(234, 179, 8, 0.34);
+  --find-match-border: rgba(202, 138, 4, 0.45);
+  --find-current-bg: rgba(249, 115, 22, 0.48);
+  --find-current-border: rgba(234, 88, 12, 0.85);
 
   /* Branch graph lanes (GitLens-inspired vibrant yet calm on light) */
   --graph-surface: var(--panel-bg);
@@ -280,6 +284,10 @@
   --heat-2: #57a889;
   --heat-3: #6c9ac7;
   --heat-4: #3e4756;
+  --find-match-bg: rgba(234, 179, 8, 0.28);
+  --find-match-border: rgba(250, 204, 21, 0.45);
+  --find-current-bg: rgba(249, 115, 22, 0.56);
+  --find-current-border: rgba(251, 146, 60, 0.92);
 
   --graph-surface: var(--panel-bg);
   --lane-0: #58a6ff;
@@ -418,6 +426,10 @@
     --heat-2: #57a889;
     --heat-3: #6c9ac7;
     --heat-4: #3e4756;
+    --find-match-bg: rgba(234, 179, 8, 0.28);
+    --find-match-border: rgba(250, 204, 21, 0.45);
+    --find-current-bg: rgba(249, 115, 22, 0.56);
+    --find-current-border: rgba(251, 146, 60, 0.92);
     --lane-0: #6ca4f5;
     --lane-1: #57b895;
     --lane-2: #a98ef8;
@@ -3730,6 +3742,173 @@ mark.search-hl {
   justify-content: flex-end;
   gap: 8px;
   padding: 8px 14px 12px 14px;
+}
+
+#confirmModal {
+  z-index: 135;
+}
+
+/* ============================================================
+ * Code Area Find Widget & Zero-Shift Highlights (VS Code Style)
+ * ============================================================ */
+.icon-btn.code-find-trigger {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+.icon-btn.code-find-trigger .ic {
+  width: 13px;
+  height: 13px;
+}
+
+.code-find-widget {
+  position: fixed;
+  z-index: 125;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 372px;
+  max-width: calc(100vw - 20px);
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.code-find-widget.hidden {
+  display: none;
+}
+
+.code-find-input-box {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+  min-width: 110px;
+  padding: 2px 4px 2px 7px;
+  border-radius: 6px;
+  background: var(--recessed-bg);
+  border: 1px solid var(--border);
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.code-find-input-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.code-find-input-box.is-error {
+  border-color: var(--red);
+  box-shadow: 0 0 0 2px var(--red-soft);
+}
+
+.code-find-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.code-find-input::placeholder {
+  color: var(--fg-3);
+  font-family: var(--font);
+  font-size: 11.5px;
+}
+
+.code-find-opts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.code-find-opt {
+  height: 20px;
+  min-width: 21px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s, color 0.1s;
+}
+.code-find-opt:hover {
+  background: var(--hover-bg);
+  color: var(--fg);
+}
+.code-find-opt.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-fg);
+}
+
+.code-find-count {
+  font-size: 11px;
+  color: var(--fg-2);
+  white-space: nowrap;
+  padding: 0 2px;
+  min-width: 34px;
+  text-align: center;
+  flex-shrink: 0;
+}
+.code-find-count.is-empty {
+  color: var(--red);
+}
+
+.code-find-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.code-find-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s, color 0.1s;
+}
+.code-find-btn:hover:not(:disabled) {
+  background: var(--hover-bg);
+  border-color: var(--border);
+  color: var(--fg);
+}
+.code-find-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.code-find-mark {
+  background: var(--find-match-bg);
+  color: inherit;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px var(--find-match-border);
+  scroll-margin-top: 84px;
+  scroll-margin-bottom: 40px;
+}
+.code-find-mark.is-current {
+  background: var(--find-current-bg);
+  box-shadow: 0 0 0 1px var(--find-current-border);
 }
 
 /* ============================================================

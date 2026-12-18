@@ -215,6 +215,9 @@
                 <button id="btnGraphDiffSplit" class="seg active" title="IDEA 风格代码块左右对照">对照</button>
               </div>
               <button id="btnGraphDiffWrap" class="btn ghost xs" title="切换长行自动换行">换行</button>
+              <button id="btnFindCommitDiff" type="button" class="icon-btn code-find-trigger" title="在代码区查找 (⌘F / Ctrl+F)" aria-label="在代码区查找">
+                <svg class="ic" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              </button>
               <button id="btnCopyCommitSha" class="btn ghost xs hidden">复制提交号</button>
               <button id="btnAiReviewCommit" class="btn ai xs hidden">✦ AI 代码审查</button>
               <button id="btnGraphInspectorExpand" class="icon-btn inspector-expand-btn" title="放大/还原代码对照区高度" aria-label="放大/还原代码对照区高度">
@@ -326,6 +329,9 @@
                 <button id="fileModeHistory" class="seg">提交历史</button>
                 <button id="fileModeDiff" class="seg">当前差异</button>
               </div>
+              <button id="btnFindTreeCode" type="button" class="icon-btn code-find-trigger" title="在代码区查找 (⌘F / Ctrl+F)" aria-label="在代码区查找">
+                <svg class="ic" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              </button>
               <button id="btnOpenTreeFile" class="btn ghost xs hidden">打开源码</button>
             </div>
           </div>
@@ -433,6 +439,9 @@
                 </div>
                 <button id="btnWorkDiffWrap" class="btn ghost xs">换行</button>
               </div>
+              <button id="btnFindWorkingDiff" type="button" class="icon-btn code-find-trigger" title="在代码区查找 (⌘F / Ctrl+F)" aria-label="在代码区查找">
+                <svg class="ic" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              </button>
               <button id="btnToggleConflictMode" class="btn ghost xs hidden">查看原始差异</button>
               <button id="btnOpenWorkingFile" class="btn ghost xs hidden">打开源码</button>
               <button id="btnBlameWorkingFile" class="btn ghost xs hidden">查看行追溯</button>
@@ -592,11 +601,32 @@
                 <button id="btnCompareDiffSplit" class="seg active" title="IDEA 风格代码块左右对照">对照</button>
               </div>
               <button id="btnCompareDiffWrap" class="btn ghost xs" title="切换长行自动换行">换行</button>
+              <button id="btnFindCompareDiff" type="button" class="icon-btn code-find-trigger" title="在代码区查找 (⌘F / Ctrl+F)" aria-label="在代码区查找">
+                <svg class="ic" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              </button>
             </div>
           </div>
           <div id="compareFileDiffView" class="diff-view empty">点击上方受影响文件可预览双分支代码差异</div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 代码区浮动查找条（VS Code 风格：⌘F / Ctrl+F） -->
+  <div id="codeFindWidget" class="code-find-widget hidden" role="dialog" aria-label="代码区查找">
+    <div id="codeFindInputBox" class="code-find-input-box">
+      <input id="codeFindInput" type="text" class="code-find-input" placeholder="在代码区查找 (Enter 下一处 / Esc 关闭)…" autocomplete="off" spellcheck="false" />
+      <div class="code-find-opts">
+        <button id="btnCodeFindCase" type="button" class="code-find-opt" title="区分大小写 (Alt+C)" aria-pressed="false">Aa</button>
+        <button id="btnCodeFindWord" type="button" class="code-find-opt" title="全字匹配 (Alt+W)" aria-pressed="false">ab</button>
+        <button id="btnCodeFindRegex" type="button" class="code-find-opt" title="使用正则表达式 (Alt+R)" aria-pressed="false">.*</button>
+      </div>
+    </div>
+    <span id="codeFindCount" class="code-find-count mono"></span>
+    <div class="code-find-nav">
+      <button id="btnCodeFindPrev" type="button" class="code-find-btn" title="上一处匹配 (Shift+Enter / Shift+F3)" aria-label="上一处匹配">↑</button>
+      <button id="btnCodeFindNext" type="button" class="code-find-btn" title="下一处匹配 (Enter / F3)" aria-label="下一处匹配">↓</button>
+      <button id="btnCodeFindClose" type="button" class="code-find-btn" title="关闭查找 (Esc)" aria-label="关闭查找">×</button>
     </div>
   </div>
 

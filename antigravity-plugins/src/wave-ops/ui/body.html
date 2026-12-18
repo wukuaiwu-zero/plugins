@@ -1,0 +1,156 @@
+<div id="app" class="app-shell">
+  <!-- Header -->
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 128 128" width="22" height="22" aria-hidden="true">
+        <defs>
+          <linearGradient id="hdrGrad" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#0F766E"/>
+            <stop offset="100%" stop-color="#2563EB"/>
+          </linearGradient>
+        </defs>
+        <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#hdrGrad)"/>
+        <circle cx="42" cy="40" r="8.5" fill="#FFFFFF"/>
+        <circle cx="42" cy="88" r="8.5" fill="#FFFFFF"/>
+        <path d="M42 48.5V79.5" fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round"/>
+        <path d="M42 74C42 58 60 58 72 56" fill="none" stroke="#BAE6FD" stroke-width="6.5" stroke-linecap="round"/>
+        <path d="M84 34L100 41V56C100 68 92 77 84 82C76 77 68 68 68 56V41L84 34Z" fill="rgba(255,255,255,0.16)" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+        <path d="M77.5 57.5L82.5 62.5L91.5 52" fill="none" stroke="#FEF08A" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span class="brand-title">Wave Ops</span>
+      <div id="repoStatusPills" class="repo-status-pills"></div>
+    </div>
+
+    <div class="top-actions">
+      <span id="lastSyncLabel" class="sync-time">未同步远端</span>
+      <button id="btnSyncRemotes" type="button" class="btn sm primary" title="并行对 PC 与 App 仓库执行绕代理 git fetch origin --prune">
+        <svg id="syncIcon" class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+          <path d="M21 3v5h-5"/>
+        </svg>
+        <span id="btnSyncText">同步远端</span>
+      </button>
+      <button id="btnOpenSettings" type="button" class="btn sm ghost" title="查看/修改 SHPMS 双仓路径与质检脚本配置">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span>设置</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Primary 2-Tab Navigation -->
+  <nav class="main-tabs" role="tablist" aria-label="Wave Ops 主导航">
+    <button id="tabBtnBranches" type="button" role="tab" aria-selected="true" class="main-tab active">
+      <span>双仓分支台账</span>
+      <span id="tabCountBranches" class="tab-count">0</span>
+    </button>
+    <button id="tabBtnPermissions" type="button" role="tab" aria-selected="false" class="main-tab">
+      <span>发版配权清单</span>
+      <span id="tabCountPerms" class="tab-count">0</span>
+    </button>
+  </nav>
+
+  <!-- Tab 1: Dual-Repo Branch Matrix -->
+  <section id="viewBranches" class="app-shell" style="flex:1;min-height:0;">
+    <div class="toolbar">
+      <div class="toolbar-row">
+        <div class="pill-group">
+          <div id="daysSegGroup" class="seg-group" aria-label="时间窗口">
+            <button type="button" class="seg-btn active" data-days="7">近 7 天</button>
+            <button type="button" class="seg-btn" data-days="14">近 14 天</button>
+            <button type="button" class="seg-btn" data-days="30">近 30 天</button>
+            <button type="button" class="seg-btn" data-days="0">全部</button>
+          </div>
+          <div id="repoViewSegGroup" class="seg-group" aria-label="仓库视图">
+            <button type="button" class="seg-btn active" data-view="both">双仓同屏</button>
+            <button type="button" class="seg-btn" data-view="pc">仅 PC</button>
+            <button type="button" class="seg-btn" data-view="app">仅 App</button>
+          </div>
+        </div>
+        <div class="pill-group">
+          <div id="authorQuickGroup" class="pill-group"></div>
+          <input id="branchSearchInput" class="search-input" type="search" placeholder="搜索分支名 / 提交摘要..." />
+        </div>
+      </div>
+
+      <div id="statusFilterGroup" class="pill-group">
+        <button type="button" class="filter-chip active" data-filter="all">全部 <span class="cnt">0</span></button>
+        <button type="button" class="filter-chip" data-filter="master_only">已合 master 未合 base <span class="cnt">0</span></button>
+        <button type="button" class="filter-chip" data-filter="unmerged_master">未合 master <span class="cnt">0</span></button>
+        <button type="button" class="filter-chip" data-filter="unmerged_base">未合 base <span class="cnt">0</span></button>
+        <button type="button" class="filter-chip" data-filter="unpushed">仅本地未推送 <span class="cnt">0</span></button>
+        <button type="button" class="filter-chip" data-filter="has_perm">含权限变更 <span class="cnt">0</span></button>
+      </div>
+    </div>
+
+    <div id="branchesScrollContainer" class="tab-body"></div>
+
+    <!-- Bottom Floating Batch Merge Bar -->
+    <div id="floatingMergeBar" class="floating-bar hidden">
+      <div class="floating-left">
+        <span id="floatingSelectSummary" style="font-weight:600;"></span>
+        <button id="btnClearSelection" type="button" class="btn xs ghost">取消勾选</button>
+      </div>
+      <div class="floating-right">
+        <label class="push-toggle" title="默认关闭；勾选后仅当 scan.mjs 返回 0 ERROR 时自动推送远端">
+          <input id="chkAutoPush" type="checkbox" />
+          <span id="chkAutoPushLabel">质检 0 ERROR 后自动 push origin</span>
+        </label>
+        <button id="btnMergeMaster" type="button" class="btn sm primary">批量合入 master（测试）</button>
+        <button id="btnMergeBase" type="button" class="btn sm teal">批量合入 base（正式）</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Release Permission List -->
+  <section id="viewPermissions" class="hidden" style="flex:1;min-height:0;display:flex;flex-direction:column;">
+    <div class="toolbar">
+      <div class="toolbar-row">
+        <div class="pill-group">
+          <button id="btnQuickPermUnmerged" type="button" class="btn sm">一键勾选：未合 base 且含权限变更</button>
+          <button id="btnQuickPermMasterOnly" type="button" class="btn sm">一键勾选：已合 master 未合 base</button>
+          <button id="btnPermClear" type="button" class="btn sm ghost">清空</button>
+          <button id="btnPermExtract" type="button" class="btn sm primary">提取清单</button>
+        </div>
+        <div class="pill-group">
+          <div id="permPerspectiveGroup" class="seg-group">
+            <button type="button" class="seg-btn active" data-mode="merged">合并总表</button>
+            <button type="button" class="seg-btn" data-mode="by-branch">按分支分组</button>
+          </div>
+          <button id="btnCopyMd" type="button" class="btn sm teal">复制 Markdown 表格</button>
+          <button id="btnCopyPlain" type="button" class="btn sm">复制纯文本清单</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="tab-body" style="padding-bottom:18px;">
+      <div class="perm-picker-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span id="permSelectionSummary" style="font-weight:600;font-size:12px;">当前已选：PC 0 条 / App 0 条</span>
+          <button id="btnTogglePermPicker" type="button" class="btn xs ghost">收起/展开手动多选区</button>
+        </div>
+        <div id="permPickerGrid" class="perm-branch-grid">
+          <div>
+            <div style="font-size:11.5px;font-weight:600;margin-bottom:4px;color:var(--fg-2);">PC 端 (shpms-eplat-web) 分支</div>
+            <div id="permPcBranchBox" class="perm-branch-box"></div>
+          </div>
+          <div>
+            <div style="font-size:11.5px;font-weight:600;margin-bottom:4px;color:var(--fg-2);">App 端 (shpms-app) 分支</div>
+            <div id="permAppBranchBox" class="perm-branch-box"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="permResultsContainer" style="display:flex;flex-direction:column;gap:12px;"></div>
+    </div>
+  </section>
+
+  <!-- Modal Host -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div id="modalCard" class="modal-card" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div id="toastEl" class="toast hidden"></div>
+</div>
